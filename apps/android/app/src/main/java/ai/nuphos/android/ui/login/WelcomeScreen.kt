@@ -217,7 +217,7 @@ private fun Actions(onSignIn: () -> Unit, onUseOwnServer: () -> Unit) {
             Text(stringResource(R.string.welcome_sign_in), fontSize = 16.sp, fontWeight = FontWeight.Medium)
         }
         TextButton(onClick = onUseOwnServer, modifier = Modifier.heightIn(min = 44.dp)) {
-            Text(stringResource(R.string.welcome_own_server), fontSize = 14.sp, fontWeight = FontWeight.Medium, color = Ink.copy(alpha = 0.7f))
+            Text(stringResource(R.string.welcome_own_server), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = Ink.copy(alpha = 0.7f))
         }
     }
 }
@@ -239,10 +239,11 @@ private fun LanguageMenu() {
     Box {
         Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface) {
             TextButton(onClick = { open = true }, modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = label },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp),
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface)) {
                 Icon(Icons.Outlined.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(languages.first { it.first == current }.second, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(languages.first { it.first == current }.second, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
         DropdownMenu(open, onDismissRequest = { open = false }) {
