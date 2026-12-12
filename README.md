@@ -1,0 +1,1 @@
+Screenshots for nuphos/nuphos#6742. Not for merging.
