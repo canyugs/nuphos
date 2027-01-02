@@ -112,6 +112,10 @@ enum Whisper {
     static let promptKey = "whisper-prompt"
     static let defaultPrompt = "Nuphos, Claude Code, Codex, GitHub, Linear, Slack, Discord."
 
+    /// Which Chinese characters a transcript is written in, picked in Account.
+    static let chineseScriptKey = "whisper-chinese-script"
+    enum ChineseScript: String, CaseIterable { case auto, simplified, traditional }
+
     struct Failure: LocalizedError {
         let errorDescription: String?
         /// The team has no subscription (`402 subscription_required`): the subscription
@@ -146,13 +150,32 @@ enum Whisper {
         return request
     }
 
+    /// Simplified writes these too, yet the converter rewrites them, as in 显著 or 大阪.
+    private static let alsoSimplified: Set<Character> = Set("著乾藉瞭俱阪跤姊苎吒么")
+
+    /// Every Traditional character is converted. The ones Simplified writes too are converted only
+    /// when the rest of the take is more Traditional than Simplified.
+    private static func simplified(_ text: String) -> String {
+        guard let simplified = text.applyingTransform(StringTransform("Hant-Hans"), reverse: false),
+              let traditional = text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) else { return text }
+        func changed(_ converted: String) -> Int {
+            zip(text, converted).filter { $0 != $1 && !alsoSimplified.contains($0) }.count
+        }
+        if changed(simplified) > changed(traditional) { return simplified }
+        return String(zip(text, simplified).map { alsoSimplified.contains($0) ? $0 : $1 })
+    }
+
     /// Whisper writes Mandarin in Simplified characters: converted to Traditional when the first
     /// Chinese language the app or the system lists is Traditional, or, with none listed, in a
-    /// Traditional region.
+    /// Traditional region. A Simplified or Traditional choice overrides that.
     static func chineseScript(_ text: String, preferred: [String] = Locale.preferredLanguages,
-                              region: String? = Locale.current.region?.identifier) -> String {
+                              region: String? = Locale.current.region?.identifier,
+                              choice: ChineseScript = UserDefaults.standard.string(forKey: chineseScriptKey)
+                                  .flatMap(ChineseScript.init) ?? .auto) -> String {
+        if choice == .simplified { return simplified(text) }
         let chinese = preferred.map { Locale.Language(identifier: $0) }.first { $0.languageCode == .chinese }
-        let traditional = chinese.map { $0.script == .hanTraditional } ?? ["TW", "HK", "MO"].contains(region)
+        let traditional = choice == .traditional
+            || chinese.map { $0.script == .hanTraditional } ?? ["TW", "HK", "MO"].contains(region)
         if !traditional { return text }
         return text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
     }

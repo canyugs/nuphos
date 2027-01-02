@@ -127,6 +127,47 @@ test('keeps the transcript when the first Chinese language listed is Simplified'
   assert.equal(await dictationText(chinese, 'zh-TW', ['zh-Hans-CN']), traditional)
 })
 
+test('a Simplified or Traditional choice overrides the languages and region', async () => {
+  const simplified = '我们用 GitHub 发布软件'
+  const traditional = '我們用 GitHub 發佈軟件'
+
+  assert.equal(
+    await dictationText({ text: simplified, language: 'chinese' }, 'zh-CN', [], '', 'traditional'),
+    traditional,
+  )
+  assert.equal(
+    await dictationText(
+      { text: traditional, language: 'chinese' },
+      'zh-TW',
+      ['zh-Hant-TW'],
+      'TW',
+      'simplified',
+    ),
+    simplified,
+  )
+  assert.equal(
+    await dictationText({ text: '這裡', language: null }, 'en', [], '', 'simplified'),
+    '這裡',
+  )
+})
+
+test('the Simplified choice leaves Simplified text as heard', async () => {
+  for (const text of [
+    '显著提高',
+    '我们用 GitHub 发布软件',
+    '乾隆时期',
+    '乾隆',
+    '慰藉',
+    '我在大阪',
+    '他在摔跤',
+  ]) {
+    assert.equal(
+      await dictationText({ text, language: 'chinese' }, 'en', [], '', 'simplified'),
+      text,
+    )
+  }
+})
+
 test('silence reads as level 0 and a full-scale signal as nearly 1', () => {
   assert.equal(levelFromSamples(new Uint8Array(64).fill(128)), 0)
   assert.equal(levelFromSamples([]), 0)
@@ -150,4 +191,17 @@ test('the waveform puts the newest levels at the right and fills the rest with t
   assert.deepEqual(waveformBars([0.2, 0.4], 4), [null, null, 0.2, 0.4])
   assert.deepEqual(waveformBars([0.1, 0.2, 0.3], 2), [0.2, 0.3])
   assert.deepEqual(waveformBars([0.5], 0), [])
+})
+
+test('the Simplified choice converts the Traditional characters of a mixed take', async () => {
+  for (const [heard, expected] of [
+    ['请打开設定', '请打开设定'],
+    ['显著提高，請看', '显著提高，请看'],
+    ['台灣', '台湾'],
+  ]) {
+    assert.equal(
+      await dictationText({ text: heard, language: 'chinese' }, 'en', [], '', 'simplified'),
+      expected,
+    )
+  }
 })
