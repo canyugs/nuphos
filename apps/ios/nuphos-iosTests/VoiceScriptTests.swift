@@ -25,4 +25,19 @@ struct VoiceScriptTests {
     func keepsTranscriptElsewhereWithoutChinese(region: String?) {
         #expect(Whisper.chineseScript(spoken, preferred: ["en-US"], region: region) == spoken)
     }
+
+    @Test func aChoiceOverridesLanguagesAndRegion() {
+        #expect(Whisper.chineseScript(spoken, preferred: ["zh-Hans"], region: "CN", choice: .traditional) == traditional)
+        #expect(Whisper.chineseScript(traditional, preferred: ["zh-Hant-TW"], region: "TW", choice: .simplified) == spoken)
+    }
+
+    @Test(arguments: ["显著提高", "我们用 GitHub 发布软件", "乾隆时期", "乾隆", "慰藉", "我在大阪", "他在摔跤"])
+    func theSimplifiedChoiceLeavesSimplifiedTextAsHeard(text: String) {
+        #expect(Whisper.chineseScript(text, preferred: [], region: "US", choice: .simplified) == text)
+    }
+
+    @Test(arguments: zip(["请打开設定", "显著提高，請看", "台灣"], ["请打开设定", "显著提高，请看", "台湾"]))
+    func theSimplifiedChoiceConvertsAMixedTake(heard: String, expected: String) {
+        #expect(Whisper.chineseScript(heard, preferred: [], region: "US", choice: .simplified) == expected)
+    }
 }

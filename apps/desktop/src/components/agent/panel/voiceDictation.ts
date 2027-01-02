@@ -89,24 +89,65 @@ export function formatElapsed(ms: number): string {
   return `${String(Math.floor(seconds / 60))}:${String(seconds % 60).padStart(2, '0')}`
 }
 
+export type ChineseScript = 'auto' | 'simplified' | 'traditional'
+
+const CHINESE_SCRIPT_KEY = 'nuphos.voiceChineseScript'
+
+export function chineseScriptPreference(): ChineseScript {
+  const stored =
+    typeof localStorage === 'undefined' ? null : localStorage.getItem(CHINESE_SCRIPT_KEY)
+
+  return stored === 'simplified' || stored === 'traditional' ? stored : 'auto'
+}
+
+export function setChineseScriptPreference(script: ChineseScript): void {
+  localStorage.setItem(CHINESE_SCRIPT_KEY, script)
+}
+
+/** Simplified writes these too, yet the converters rewrite them, as in 显著 or 大阪. */
+const ALSO_SIMPLIFIED = '著乾藉瞭俱阪跤姊苎吒么'
+
+/**
+ * Every Traditional character is converted. The ones Simplified writes too are
+ * converted only when the rest of the take is more Traditional than Simplified.
+ */
+async function toSimplified(text: string): Promise<string> {
+  const [t2cn, cn2t] = await Promise.all([import('opencc-js/t2cn'), import('opencc-js/cn2t')])
+  const source = Array.from(text)
+  const simplified = Array.from(t2cn.Converter({ from: 'tw', to: 'cn' })(text))
+  const traditional = Array.from(cn2t.Converter({ from: 'cn', to: 'tw' })(text))
+  const changed = (converted: string[]) =>
+    converted.filter((c, i) => c !== source[i] && !ALSO_SIMPLIFIED.includes(source[i])).length
+  const isTraditional = changed(simplified) > changed(traditional)
+
+  return simplified
+    .map((c, i) => (!isTraditional && ALSO_SIMPLIFIED.includes(source[i]) ? source[i] : c))
+    .join('')
+}
+
 /**
  * Whisper writes Mandarin in Simplified characters. Like the iOS and Android
  * apps, they are converted to Traditional when the first Chinese language the
  * app or the system lists is Traditional, or, with none listed, in a Traditional
- * region. The converter loads on the first such take.
+ * region. A Simplified or Traditional preference overrides that. The converter
+ * loads on the first take that needs it.
  */
 export async function dictationText(
   { text, language }: { text: string; language: string | null },
   locale: string,
   preferred: readonly string[] = navigator.languages,
   region?: string,
+  script: ChineseScript = chineseScriptPreference(),
 ): Promise<string> {
   if (language !== 'chinese') return text
+  if (script === 'simplified') return toSimplified(text)
   const chinese = [locale, ...preferred].find((tag) => /^zh\b/i.test(tag))
 
-  const traditional = chinese
-    ? matchLocale(chinese) === 'zh-TW'
-    : ['TW', 'HK', 'MO'].includes(region ?? (await window.api.appRegion()))
+  const traditional =
+    script === 'traditional' ||
+    (chinese
+      ? matchLocale(chinese) === 'zh-TW'
+      : ['TW', 'HK', 'MO'].includes(region ?? (await window.api.appRegion())))
 
   if (!traditional) return text
   const { Converter } = await import('opencc-js/cn2t')
