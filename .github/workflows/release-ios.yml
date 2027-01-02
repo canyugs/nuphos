@@ -24,6 +24,10 @@ on:
         description: Ship to internal TestFlight testers only, skipping External Beta and the GitHub release; needs review off. The same build can go out later through build
         type: boolean
         default: false
+      no_carplay:
+        description: Archive without CarPlay voice even if the signing profile grants it; leave build empty
+        type: boolean
+        default: false
 
 concurrency:
   group: release-ios
@@ -77,6 +81,11 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo '::error::Expected a stable SemVer version'; exit 1; }
           [[ "$RELEASE_TAG" == "ios-v$VERSION" ]] || { echo '::error::Tag must match the component package version'; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Drop CarPlay only from a new archive
+        if: inputs.no_carplay && inputs.build != ''
+        run: |
+          echo '::error::no_carplay cannot change an uploaded build; leave build empty'
+          exit 1
       - name: Keep internal builds internal
         if: inputs.runtime || inputs.internal
         env:
@@ -228,6 +237,8 @@ jobs:
       # profile issued before Push Notifications was enabled ships without push.
       - name: Match push and CarPlay entitlements to the profile
         working-directory: apps/ios
+        env:
+          NO_CARPLAY: ${{ inputs.no_carplay }}
         run: |
           set -euo pipefail
           PROFILE_PLIST="$RUNNER_TEMP/profile.plist"
@@ -239,6 +250,11 @@ jobs:
 
           # CarPlay voice is a separate, Apple-managed capability. An older
           # or messaging-only profile must keep the regular phone launch path.
+          # The archive check below reads this same file, so without the grant
+          # here it fails if the signed app still has CarPlay.
+          if [[ "$NO_CARPLAY" == "true" ]]; then
+            /usr/libexec/PlistBuddy -c 'Delete :Entitlements:com.apple.developer.carplay-voice-based-conversation' "$PROFILE_PLIST"
+          fi
           python3 scripts/configure-carplay.py "$PROFILE_PLIST"
 
       # The build number is the UTC minute of this run. Build numbers must keep

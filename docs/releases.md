@@ -108,6 +108,11 @@ To try a build on real devices before external testers get it, dispatch with
 submission and no GitHub Release. To send that same build out later, dispatch
 again with `build` set to its number and `internal` off.
 
+If the signing profile grants CarPlay voice but the release must ship without
+it, dispatch with `no_carplay=true` and `build` empty. The run archives a new
+build without the CarPlay entitlement and scene, and fails if the signed app
+still has them.
+
 To see where the newest builds stand, run `ios-testflight-status.yml` from
 `main`. It is read-only and lists each build's processing and Beta App Review
 state in the run summary, and the newest uploads with the errors Apple gave.
