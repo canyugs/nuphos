@@ -22,8 +22,17 @@ import kotlinx.serialization.json.JsonObject
  * nuphos.ai/.well-known/assetlinks.json.
  */
 object Passkeys {
+    /** The oldest Play services that `credentials-play-services-auth` works with. */
+    private const val MIN_PLAY_SERVICES = 230815045
+
     /** Before Android 14, Credential Manager reaches passkeys only through Google Play services. */
-    fun available(context: Context): Boolean = Build.VERSION.SDK_INT >= 34 || hasPlayServices(context)
+    fun available(context: Context): Boolean = available(Build.VERSION.SDK_INT) { minVersion ->
+        GoogleApiAvailabilityLight.getInstance()
+            .isGooglePlayServicesAvailable(context, minVersion) == ConnectionResult.SUCCESS
+    }
+
+    internal fun available(sdk: Int, playServicesAtLeast: (Int) -> Boolean): Boolean =
+        sdk >= 34 || playServicesAtLeast(MIN_PLAY_SERVICES)
 
     /** A passkey's answer to `options`, as `AuthenticationResponseJSON`. */
     suspend fun answer(activity: Activity, options: JsonObject): JsonElement {
@@ -44,6 +53,6 @@ object Passkeys {
     }
 }
 
-/** Push and, before Android 14, passkeys need it; many phones sold in China have none. */
+/** Push needs it; many phones sold in China have none. */
 fun hasPlayServices(context: Context): Boolean =
     GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
