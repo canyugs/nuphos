@@ -4,12 +4,11 @@ import { t } from '../../i18n'
 import { signedOutHere } from '../../lib/agentName'
 
 import { clock, deskReadings } from './boxMetricsPresentation'
-import { NewAgentMenu, RuntimesMenu } from './BoxParts'
+import { AddAccountButton, RuntimesMenu } from './BoxParts'
 
 import './BoxDeskInfo.css'
 
 import type { AgentDevice } from '../../api'
-import type { LocalAgentProvider } from '../../api/device-types'
 import type { RuntimeInstance } from '../../types/runtime'
 import type { MetricsStatus } from './boxMetricsPresentation'
 
@@ -61,19 +60,16 @@ export function DeskReadings({
 
 /** The machine's agents, or one short line about why there are none yet. Never empty slots. */
 export function DeskAgents({
-  teamId,
   device,
   agents,
   starting,
   away,
   dim,
   busy,
-  here,
   onSelect,
   onAdd,
   canAdd,
 }: {
-  teamId: string
   device: AgentDevice
   agents: RuntimeInstance[]
   /** Setting up or restarting: its runtimes are on their way. */
@@ -82,16 +78,14 @@ export function DeskAgents({
   away: boolean
   dim: boolean
   busy: boolean
-  /** This is the computer the app runs on. */
-  here: boolean
   onSelect: (runtimeId: string) => void
-  onAdd: (provider: LocalAgentProvider, signIn?: string) => void
-  /** Whether + shows: on a running machine; without it and without agents the row stays empty. */
+  onAdd: () => void
+  /** Whether Add account shows: on a running machine; without it and without agents the row stays empty. */
   canAdd: boolean
 }) {
   if (away) return null
   if (starting) return <p className="desk-note">{t('Starting runtimes…')}</p>
-  // The + menu still has the signed-out ones, to sign in again.
+  // Add account still has the signed-out ones, to sign in again.
   const listed = agents.filter((agent) => !signedOutHere(agent))
 
   if (listed.length === 0 && (dim || !canAdd)) return null
@@ -111,14 +105,7 @@ export function DeskAgents({
       )}
       {plus && (
         <li className="shrink-0">
-          <NewAgentMenu
-            teamId={teamId}
-            device={device}
-            agents={agents}
-            busy={busy}
-            here={here}
-            onAdd={onAdd}
-          />
+          <AddAccountButton computer={device.label} busy={busy} onClick={onAdd} />
         </li>
       )}
     </ul>

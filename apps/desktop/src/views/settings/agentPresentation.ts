@@ -167,8 +167,8 @@ export function ownCliProvider(
 }
 
 /**
- * The agents of a provider that New Agent signs in, each of them, as a signed-out one is listed
- * nowhere else. A lapsed sign-in so never turns into a second agent; with none, New Agent adds one,
+ * The agents of a provider that Add account signs in, any of them, as a signed-out one is listed
+ * nowhere else. A lapsed sign-in so never turns into a second agent; with none, Add account adds one,
  * which has the computer install the CLI it is missing. An older host is the backend's to refuse:
  * the agents a computer lists say nothing about what its host can do.
  */

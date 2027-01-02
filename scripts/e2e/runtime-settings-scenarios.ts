@@ -1,4 +1,4 @@
-// #5183: this computer's Codex signs in with an API key through New runtime, a turned-down key
+// #5183: this computer's Codex signs in with an API key through Add account, a turned-down key
 // says so, and its custom provider is tested before it is saved, with each answer in the form.
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -7,7 +7,7 @@ import { join } from 'node:path'
 
 import { openCodexCard } from './codex-card.ts'
 import { artifacts, home, until } from './processes.ts'
-import { escapeRuntimeSettings, openComputers } from './ui.ts'
+import { addAccount, escapeRuntimeSettings, openComputers } from './ui.ts'
 
 import type { Scenario } from './ui.ts'
 import type { AddressInfo } from 'node:net'
@@ -58,7 +58,7 @@ function userDir(userId: string): string {
 
 export const runtimeSettingsScenarios: Scenario[] = [
   {
-    name: 'Codex signs in with an API key through New runtime, and its custom provider is tested first',
+    name: 'Codex signs in with an API key through Add account, and its custom provider is tested first',
     run: async (page, stack) => {
       // Answers as a Responses API does: 401 for a turned-down key, 400 for an empty body.
       const provider = createServer((req, res) => {
@@ -107,9 +107,13 @@ export const runtimeSettingsScenarios: Scenario[] = [
           ),
         )
         await openComputers(page)
-        // Signed out, it is not listed: New runtime signs it in.
-        await page.getByRole('button', { name: `New runtime on ${hostname()}` }).click()
-        await page.getByRole('menuitem', { name: 'Sign in to Codex' }).click()
+        // Signed out, it is not listed: Add account signs it in.
+        await addAccount(page, hostname(), 'Codex')
+
+        await page
+          .getByRole('dialog', { name: 'Add account' })
+          .getByRole('button', { name: 'Continue' })
+          .click()
 
         // Account or key: the key one, a turned-down key first.
         const dialog = page.getByRole('dialog', { name: 'Sign in with ChatGPT' })
