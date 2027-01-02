@@ -105,6 +105,8 @@ export function registerOauthTokenRoute(router: Router<'/oauth', BlankEnv>) {
         userId: record.userId,
         clientId: record.clientId,
         redirectUri: record.redirectUri,
+        scope: record.scope,
+        teamIds: record.teamIds,
         approvedAt,
       })
 

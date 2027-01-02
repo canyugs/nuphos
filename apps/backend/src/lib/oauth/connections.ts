@@ -4,7 +4,8 @@
 // The record decides whether the client's tokens still work. Each token names
 // the grant it was issued under, and disconnecting ends that grant for good: a
 // token issued by a request that was already running is refused too. An ended
-// record is kept until every token from before it has expired.
+// record is kept until every token from before it has expired. A sign-in whose
+// access does not include all of the connection's starts a new grant the same way.
 //
 // Tokens issued before these records existed (or by a backend that does not know
 // them yet) name no grant. They work while the connection was never ended, and
@@ -18,6 +19,7 @@ import { db } from '@/lib/db'
 import { users } from '@/lib/identity/shared'
 import { isLoopbackHost } from '@/routes/oauth/shared'
 
+import { approvedAccess } from './connection-access'
 import {
   authCodesIssuedBy,
   getClient,
@@ -27,9 +29,10 @@ import {
   refreshTokensIssuedBy,
 } from './store'
 
+import type { ConnectionAccess } from './connection-access'
 import type { Collection } from 'mongodb'
 
-export type McpConnection = {
+export type McpConnection = ConnectionAccess & {
   _id: string // connectionId(userId, clientId)
   userId: string
   clientId: string
@@ -41,9 +44,9 @@ export type McpConnection = {
   redirectHost: string | null
   /** Set when the connection was ended; cleared when the person signs the tool in again. */
   endedAt: Date | null
-  /** When it was last ended. Stays after a new sign-in: an approval from before it stays refused. */
+  /** When a grant was last ended. Stays after a new sign-in: an approval from before it stays refused. */
   lastEndedAt: Date | null
-  /** That later sign-in. Tokens without a grant from before it stay refused. */
+  /** When the current grant replaced an ended one. Tokens without a grant from before it stay refused. */
   reopenedAt: Date | null
   expiresAt: Date
 }
@@ -83,25 +86,25 @@ export async function openConnection(params: {
   userId: string
   clientId: string
   redirectUri: string
+  scope: string
+  teamIds?: string[]
   approvedAt: Date
 }): Promise<string | null> {
   const { userId, clientId } = params
   const _id = connectionId(userId, clientId)
   const now = new Date()
+  const { fields, covered, sinceEnded, firstRecord } = approvedAccess(params)
   const used = {
     lastUsedAt: now,
     expiresAt: expiryFrom(now),
     redirectHost: hostOf(params.redirectUri),
+    ...fields,
   }
 
   // The second pass finds what a concurrent sign-in inserted during the first.
   for (let attempt = 0; attempt < 2; attempt++) {
     const live = await mcpConnections().findOneAndUpdate(
-      {
-        _id,
-        endedAt: null,
-        $or: [{ lastEndedAt: null }, { lastEndedAt: { $lt: params.approvedAt } }],
-      },
+      { _id, endedAt: null, ...sinceEnded, ...covered },
       { $set: used },
     )
 
@@ -117,6 +120,12 @@ export async function openConnection(params: {
       return live.grantId
     }
     const grantId = randomUUID()
+    const narrowed = await mcpConnections().findOneAndUpdate(
+      { _id, endedAt: null, ...sinceEnded, $nor: [covered] },
+      { $set: { ...used, grantId, reopenedAt: now, lastEndedAt: params.approvedAt } },
+    )
+
+    if (narrowed) return grantId
     const reopened = await mcpConnections().findOneAndUpdate(
       { _id, endedAt: { $lt: params.approvedAt } },
       { $set: { ...used, grantId, connectedAt: now, reopenedAt: now, endedAt: null } },
@@ -131,8 +140,7 @@ export async function openConnection(params: {
         grantId,
         connectedAt: now,
         endedAt: null,
-        lastEndedAt: null,
-        reopenedAt: null,
+        ...firstRecord,
         ...used,
       })
 

@@ -155,6 +155,9 @@ connection. Requested teams you do not belong to are refused, and the page asks
 you to choose from your own teams or explicitly allow all of them. A
 team-limited grant only lists and answers questions in those teams.
 
+If you sign the same tool in again and allow less than before (a narrower
+scope or fewer teams), its earlier sign-ins stop working.
+
 Each open question in `nuphos_check` includes a `version`, `multi_select`
 (whether several choices are allowed), and `attachments` with each file's name
 and type. Pass that `version` as `expected_version` with `request_id` to
