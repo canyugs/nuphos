@@ -105,7 +105,6 @@ final class RuntimeSignInOnComputerUITests: XCTestCase {
         let app = launch()
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "OpenCode")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 30), "The unlisted computer's runtime is not listed")
-        row.swipeUp()
         row.tap()
 
         XCTAssertTrue(app.staticTexts["Ask its owner to sign in"].waitForExistence(timeout: 10),
@@ -160,7 +159,9 @@ final class RuntimeSignInOnComputerUITests: XCTestCase {
         XCTAssertTrue(actions.waitForExistence(timeout: 30), "\(device) has no menu")
         actions.tap()
         let add = app.buttons["new-runtime-device:\(device)"]
-        XCTAssertTrue(add.waitForExistence(timeout: 15), "\(device) offers no New runtime")
+        // The item exists before the menu has finished opening, and cannot be tapped until it has.
+        let tappable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND isHittable == true"), object: add)
+        XCTAssertEqual(XCTWaiter.wait(for: [tappable], timeout: 15), .completed, "\(device) offers no New runtime")
         add.tap()
         let choices = app.buttons.matching(identifier: "provider-\(provider)")
         // A tap that lands while the menu is still opening can be dropped, leaving the menu up.
