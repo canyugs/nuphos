@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 
+import { stubAnswers } from './entitlements-stub.ts'
 import { until } from './processes.ts'
 import { E2E_JWT_SECRET } from './slack-stub.ts'
 import { newTask, send } from './ui.ts'
@@ -98,14 +99,13 @@ export const managedConnectorScenarios: Scenario[] = [
       const period = new Date().toISOString().slice(0, 7)
       const spendId = `${stack.teamId}:${period}`
 
+      const monidPath = `/teams/${stack.teamId}/allowed/monid`
+
+      stubAnswers[monidPath] = { allowed: true, limitUsd: 5 }
       try {
         inDatabase(
           stack,
-          `await db.collection('teams').updateOne(
-            { _id: new ObjectId(process.argv[2]) },
-            { $set: { monidMonthlyIncludedUsd: 5 } },
-          )
-          await db.collection('monid_spend').updateOne(
+          `await db.collection('monid_spend').updateOne(
             { _id: process.argv[3] },
             {
               $set: {
@@ -198,14 +198,10 @@ export const managedConnectorScenarios: Scenario[] = [
         })
         await page.keyboard.press('Escape')
       } finally {
+        stubAnswers[monidPath] = undefined
         inDatabase(
           stack,
-          `await db.collection('teams').updateOne(
-            { _id: new ObjectId(process.argv[2]) },
-            { $unset: { monidMonthlyIncludedUsd: '' } },
-          )
-          await db.collection('monid_spend').deleteOne({ _id: process.argv[3] })`,
-          stack.teamId,
+          `await db.collection('monid_spend').deleteOne({ _id: process.argv[2] })`,
           spendId,
         )
       }

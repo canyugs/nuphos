@@ -7,15 +7,19 @@ import { config } from '@/config'
 import { AppError } from '@/lib/errors'
 import { logEvent } from '@/lib/observability'
 
-// The month's allowance, where there is one: only for showing what is left.
-const limitSeconds = z.number().nonnegative().optional()
+// The month's allowance, where there is one. `limitSeconds` only shows what is left;
+// `limitUsd` is the budget the backend itself holds Monid runs to.
+const limits = {
+  limitSeconds: z.number().nonnegative().optional(),
+  limitUsd: z.number().nonnegative().optional(),
+}
 const Answer = z.discriminatedUnion('allowed', [
-  z.object({ allowed: z.literal(true), limitSeconds }),
+  z.object({ allowed: z.literal(true), ...limits }),
   // What the client is told, as the error of a 402.
-  z.object({ allowed: z.literal(false), code: z.string(), message: z.string(), limitSeconds }),
+  z.object({ allowed: z.literal(false), code: z.string(), message: z.string(), ...limits }),
 ])
 
-type Feature = 'voice-input' | 'live-voice' | 'meetings'
+type Feature = 'voice-input' | 'live-voice' | 'meetings' | 'monid'
 
 /** The last answer for each team and feature, used while the service can't answer. */
 const lastAnswers = new Map<string, z.infer<typeof Answer>>()

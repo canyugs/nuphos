@@ -41,7 +41,7 @@ Monid 會顯示於**連接器 → 文件與知識**中，呈現本月用量與 U
 | 變數 | 作用 |
 | --- | --- |
 | `MONID_API_KEY` | 你的 Monid 工作區 API 金鑰。沒有它，agent 就不會取得 Monid。 |
-| `MONID_DEFAULT_MONTHLY_INCLUDED_USD` | 每個團隊的每月預算，以美元計算。預設為 `0`，代表團隊沒有任何額度。 |
+| `MONID_DEFAULT_MONTHLY_INCLUDED_USD` | 每個團隊的每月預算，以美元計算。預設為 `0`，代表團隊沒有任何額度。你自己的服務可以[為各團隊分別設定](/zh-Hant/developers/self-host#限制各團隊能使用的功能)。 |
 | `MONID_MAX_RUN_COST_USD` | 單次執行最多可花費的金額。預設為 `1`。 |
 | `MONID_WEBHOOK_SECRET` | 一個 Monid webhook 的簽章金鑰，該 webhook 指向 `<your backend>/monid/webhook`，接收 `run.*` 與 `wallet.balance_exhausted` 事件。建議設定，這樣 agent 停止等待的執行仍會被計入。 |
 

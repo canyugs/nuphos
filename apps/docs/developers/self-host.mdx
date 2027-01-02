@@ -135,6 +135,7 @@ GET <url>/teams/<teamId>/allowed/<feature>?usedSeconds=<seconds>
 | `voice-input` | each transcription | not sent |
 | `live-voice` | a call starts, and every few minutes during it | the team's call time this month, in blocks of up to five minutes |
 | `meetings` | a Bot joins a meeting | the team's meeting time this month, rounded up to a minute |
+| `monid` | a [Monid](/connectors/monid) run | not sent |
 
 Months start on the 1st at midnight UTC. Answer `{ "allowed": true }` for a feature
 you do not limit.
@@ -152,6 +153,9 @@ Answer with status 200 and one of these:
 To limit the time a team has each month, refuse once `usedSeconds` reaches the limit. Add
 `"limitSeconds": 36000` to either answer and the app shows how much is left. A call
 may pass the limit by up to five minutes, and a meeting that has started is not cut short.
+
+For `monid`, add `"limitUsd": 5` to give the team its own monthly budget. The backend
+keeps its runs within it. Without `limitUsd`, `MONID_DEFAULT_MONTHLY_INCLUDED_USD` applies.
 
 When you refuse, the app gets a 402 error with your `code` and `message`. Use the code
 `subscription_required` if the app should say that the feature needs a

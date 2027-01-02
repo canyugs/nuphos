@@ -1,8 +1,8 @@
-import { MongoServerError, ObjectId } from 'mongodb'
+import { MongoServerError } from 'mongodb'
 
 import { config } from '@/config'
+import { assertEntitled, entitlement } from '@/lib/entitlements'
 import { AppError } from '@/lib/errors'
-import { teams } from '@/lib/identity/shared'
 import { logEvent } from '@/lib/observability'
 import { monidRuns, monidSpend } from '@/models/monid'
 
@@ -21,24 +21,21 @@ function resetsAt(period: string): Date {
   return new Date(Date.UTC(Number(period.slice(0, 4)), Number(period.slice(5, 7)), 1))
 }
 
-/** The team's monthly Monid budget in micro-USD; the deployment default when the team has none. */
-export async function monidMonthlyBudget(teamId: string): Promise<number> {
-  const team = await teams().findOne(
-    { _id: new ObjectId(teamId) },
-    { projection: { monidMonthlyIncludedUsd: 1 } },
-  )
-
-  return Math.floor(
-    (team?.monidMonthlyIncludedUsd ?? config.monid.defaultMonthlyIncludedUsd) * MICRO_USD,
-  )
-}
+/**
+ * A month's budget in micro-USD: what the entitlements service allows the team, else the
+ * deployment's own, so an unanswered question never opens the wallet.
+ */
+const budgetOf = (answer: { limitUsd?: number }) =>
+  Math.floor((answer.limitUsd ?? config.monid.defaultMonthlyIncludedUsd) * MICRO_USD)
 
 export async function monidUsage(teamId: string, now = new Date()) {
   const period = periodOf(now)
-  const [budget, spend] = await Promise.all([
-    monidMonthlyBudget(teamId),
+  const [answer, spend] = await Promise.all([
+    entitlement(teamId, 'monid'),
     monidSpend().findOne({ _id: spendId(teamId, period) }),
   ])
+
+  const budget = answer.allowed ? budgetOf(answer) : 0
 
   return {
     period,
@@ -67,7 +64,7 @@ export async function reserveMonidBudget(
       'A run needs a maxCost of at least $0.000001.',
     )
   }
-  const budget = await monidMonthlyBudget(teamId)
+  const budget = budgetOf(await assertEntitled(teamId, 'monid'))
 
   if (budget <= 0) {
     throw new AppError(402, 'monid_not_included', "Monid is not included in this team's plan.")

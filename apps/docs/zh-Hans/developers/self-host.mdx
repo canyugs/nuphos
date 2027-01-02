@@ -92,6 +92,7 @@ GET <url>/teams/<teamId>/allowed/<feature>?usedSeconds=<seconds>
 | `voice-input` | 每次转写之前 | 不发送 |
 | `live-voice` | 通话开始之前，以及通话中每隔几分钟 | 团队本月的通话时间，以最多五分钟为一个区块计算 |
 | `meetings` | Bot 加入会议之前 | 团队本月的会议时间，进位到整分钟 |
+| `monid` | 每次运行 [Monid](/zh-Hans/connectors/monid) 之前 | 不发送 |
 
 每个月从 1 日 UTC 午夜开始。不想限制的功能，请回复 `{ "allowed": true }`。
 
@@ -106,6 +107,8 @@ GET <url>/teams/<teamId>/allowed/<feature>?usedSeconds=<seconds>
 ```
 
 要限制团队每月的使用时间，请在 `usedSeconds` 达到上限时拒绝。在任一种回复中加上 `"limitSeconds": 36000`，App 就会显示剩余额度。通话最多可能超出上限五分钟，已经开始的会议则不会中断。
+
+对于 `monid`，加上 `"limitUsd": 5` 就能给该团队自己的每月预算，后端会把运行费用控制在预算内。没有 `limitUsd` 时，使用 `MONID_DEFAULT_MONTHLY_INCLUDED_USD`。
 
 拒绝时，App 会收到 402 错误，其中包含你的 `code` 和 `message`。如果要让 App 显示这项功能需要订阅，请使用代码 `subscription_required`；要显示本月语音分钟数已用完，请使用 `voice_minutes_exhausted`。
 

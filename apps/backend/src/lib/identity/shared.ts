@@ -67,8 +67,6 @@ export type NuphosTeamDoc = {
   boxVcpuLimit?: number
   /** Faces beyond the open ones that this team can pick; set by an admin. */
   availableFaces?: string[]
-  /** USD of Monid usage included each month; written only by the billing service. */
-  monidMonthlyIncludedUsd?: number
   /** Where the plan behind those limits is billed; written only by the billing service. */
   planSource?: 'stripe' | 'apple'
   /** Held while a Box starts in this team, so two starts cannot both pass its limit. */

@@ -36,6 +36,7 @@ let catalogFails = false
 let catalogAsked: (string | null)[] = []
 let server: ReturnType<typeof Bun.serve>
 const saved = { ...config.monid }
+const savedEntitlementsUrl = config.entitlementsUrl
 const logged: string[] = []
 
 const app = new Hono<{ Variables: TeamAuthVariables }>()
@@ -133,6 +134,15 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
           body: await req.text(),
         }
 
+        // The entitlements service: a plan with 3 USD for TEAM, none for the other.
+        if (url.pathname.endsWith('/allowed/monid')) {
+          return Response.json(
+            url.pathname.includes(TEAM.toHexString())
+              ? { allowed: true, limitUsd: 3 }
+              : { allowed: false, code: 'monid_not_included', message: 'Not in your plan.' },
+          )
+        }
+
         if (url.pathname === '/public/v1/endpoints') {
           if (catalogFails) return new Response('down', { status: 500 })
 
@@ -177,7 +187,6 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
         ownerID: MEMBER,
         contactEmails: [],
         members: [{ userId: MEMBER, role: 'EDITOR' as const, joinedAt: now }],
-        ...(id === TEAM ? { monidMonthlyIncludedUsd: 3 } : {}),
         createdAt: now,
         updatedAt: now,
       })),
@@ -185,6 +194,7 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
   })
 
   beforeEach(async () => {
+    config.entitlementsUrl = `http://127.0.0.1:${String(server.port)}`
     config.monid = {
       apiKey: KEY,
       upstreamUrl: `http://127.0.0.1:${String(server.port)}`,
@@ -227,6 +237,7 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
 
   afterAll(async () => {
     config.monid = saved
+    config.entitlementsUrl = savedEntitlementsUrl
     await server.stop(true)
     const teamIds = [TEAM, UNPLANNED].map((id) => id.toHexString())
 
@@ -438,6 +449,24 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
     onRunGet = () => Response.json(polled(id, 0.9))
     await request('GET', `${base(UNPLANNED)}/proxy/v1/runs/${id}`)
     expect(await usage()).toMatchObject({ spentUsd: 0.3, heldUsd: 0 })
+  })
+
+  test('gives every team the deployment budget when no service decides', async () => {
+    const url = config.entitlementsUrl
+
+    config.entitlementsUrl = undefined
+    config.monid.defaultMonthlyIncludedUsd = 2
+    try {
+      expect(await usage(UNPLANNED)).toMatchObject({ includedUsd: 2 })
+      config.monid.defaultMonthlyIncludedUsd = 0
+      const refused = await run({ ...READ_ONLY, input: {} }, UNPLANNED)
+
+      expect(refused.status).toBe(402)
+      expect(await code(refused)).toBe('monid_not_included')
+    } finally {
+      config.entitlementsUrl = url
+      config.monid.defaultMonthlyIncludedUsd = 0
+    }
   })
 
   test('never holds more than the budget across concurrent runs', async () => {

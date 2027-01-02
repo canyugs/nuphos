@@ -9,7 +9,7 @@ export type MonidConfig = {
   /** The `whsec_` secret of the Monid webhook endpoint that reports run costs. */
   webhookSecret?: string
   upstreamUrl: string
-  /** Monthly budget for a team without its own `monidMonthlyIncludedUsd`. */
+  /** Monthly budget for a team the entitlements service gives none of its own. */
   defaultMonthlyIncludedUsd: number
   /** The most one run may cost; every run's `maxCost` is held to it. */
   maxRunCostUsd: number

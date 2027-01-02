@@ -77,7 +77,7 @@ request and the team's budget.
 | Variable | What it does |
 | --- | --- |
 | `MONID_API_KEY` | Your Monid workspace API key. Without it the agent is not offered Monid. |
-| `MONID_DEFAULT_MONTHLY_INCLUDED_USD` | The monthly budget of every team, in US dollars. `0`, the default, gives teams none. |
+| `MONID_DEFAULT_MONTHLY_INCLUDED_USD` | The monthly budget of every team, in US dollars. `0`, the default, gives teams none. Your own service can [give each team its own](/developers/self-host#limit-what-each-team-may-use). |
 | `MONID_MAX_RUN_COST_USD` | The most a single run may cost. Defaults to `1`. |
 | `MONID_WEBHOOK_SECRET` | The signing secret of a Monid webhook pointed at `<your backend>/monid/webhook` for the `run.*` and `wallet.balance_exhausted` events. Recommended, so runs the agent stopped waiting for are still counted. |
 
