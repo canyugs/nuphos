@@ -81,7 +81,9 @@ fun NuphosRoot(auth: AuthSession) {
                             key(user.id) {
                                 MobileOnboardingEntry(user, token, currentToken = { auth.token }, onSignOut = { auth.signOut() }) { firstBotChat ->
                                     // Asked once Home shows, so the system prompt never covers the cloud tour.
-                                    LaunchedEffect(Unit) { host?.requestNotificationPermission() }
+                                    // Without Play services no push can arrive, so there is nothing to ask for.
+                                    val context = LocalContext.current
+                                    LaunchedEffect(Unit) { if (ai.nuphos.android.data.hasPlayServices(context)) host?.requestNotificationPermission() }
                                     SignedInHost(user, token, firstBotChat = firstBotChat)
                                 }
                             }
