@@ -12,7 +12,6 @@ import ai.nuphos.android.session.BotQuestions
 import ai.nuphos.android.session.returnTime
 import ai.nuphos.android.session.OpenQuestions
 import ai.nuphos.android.ui.chat.rememberLinkHandler
-import ai.nuphos.android.ui.chat.SecretCardState
 import ai.nuphos.android.ui.chats.DecisionSheet
 import ai.nuphos.android.ui.chats.DecisionPage
 import ai.nuphos.android.ui.chats.summary
@@ -28,7 +27,6 @@ import ai.nuphos.android.ui.theme.IosText
 import ai.nuphos.android.ui.theme.LocalChatCanvas
 import ai.nuphos.android.ui.theme.LocalMuted
 import ai.nuphos.android.ui.theme.NuphosRadius
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -44,14 +42,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.wrapContentHeight
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import ai.nuphos.android.ui.components.LocalNuphosChromeInsets
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -60,13 +57,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.SaveableStateHolder
-import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -77,188 +71,85 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavHostController
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.time.Instant
 
-internal class InboxSelection(
-    private val details: SaveableStateHolder,
-    val actionScope: CoroutineScope,
-    initialRound: List<String>,
-    initialCursor: Int,
-) {
-    private var round by mutableStateOf(initialRound)
-    private var cursor by mutableStateOf(initialCursor)
-    private var secretInput: Pair<String, SecretCardState>? = null
-    var sourceOrder by mutableStateOf(emptyList<String>())
-        private set
-    val roundSize get() = round.size
-
-    fun review(cards: List<BotQuestion>, groups: List<List<BotQuestion>>) {
-        if (cards.firstOrNull()?.id != round.getOrNull(cursor)) secretInput = null
-        sourceOrder = groups.map { it.first().sourceId }
-        cursor = 0
-        round = cards.map { it.id }
-    }
-
-    fun activeIndex(questions: Map<String, BotQuestion>): Int? =
-        (cursor until round.size).firstOrNull { round[it] in questions }
-
-    fun idAt(index: Int): String = round[index]
-
-    fun seek(index: Int) {
-        if (cursor < index) {
-            if (secretInput?.first != round.getOrNull(index)) secretInput = null
-            cursor = index
-        }
-    }
-
-    fun finish() {
-        round = emptyList()
-        cursor = 0
-        secretInput = null
-    }
-
-    fun inputFor(question: BotQuestion): SecretCardState? {
-        val request = question.secretPart?.secretRequest ?: return null
-        val count = request.fields?.size ?: 1
-        return secretInput?.takeIf { it.first == question.id && it.second.values.size == count }?.second
-            ?: SecretCardState(count, actionScope).also {
-                secretInput = question.id to it
-            }
-    }
-
-    // Keep the same form composition when the window moves it between presentations.
-    val answerContent = movableContentOf { id: String, content: @Composable () -> Unit ->
-        details.SaveableStateProvider(id, content)
-    }
-
-    companion object {
-        fun saver(details: SaveableStateHolder, scope: CoroutineScope) = listSaver<InboxSelection, Any>(
-            save = { listOf(ArrayList(it.round), it.cursor, ArrayList(it.sourceOrder)) },
-            restore = {
-                @Suppress("UNCHECKED_CAST")
-                InboxSelection(details, scope, it[0] as List<String>, it[1] as Int).apply {
-                    sourceOrder = it[2] as List<String>
-                }
-            },
-        )
-    }
-}
-
+/** Questions grouped by their Bot or Task, with one answer card open at a time. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun rememberInboxSelection(inbox: OpenQuestions?): InboxSelection = key(inbox?.workspaceId) {
-    val details = rememberSaveableStateHolder()
-    val scope = rememberCoroutineScope()
-    rememberSaveable(saver = InboxSelection.saver(details, scope)) {
-        InboxSelection(details, scope, emptyList(), 0)
-    }
-}
-
-@Composable
-internal fun InboxDecision(
-    inbox: OpenQuestions?,
-    state: InboxSelection,
-    nav: NavHostController,
-    allowed: () -> Boolean,
-    inline: Boolean,
-    connect: (BotQuestion) -> Unit,
-) {
-    if (inbox == null) return
-    val byId = inbox.waiting.associateBy { it.id }
-    val index = state.activeIndex(byId)
-    LaunchedEffect(index, inbox.loaded, state.roundSize) {
-        if (index != null) state.seek(index)
-        else if (inbox.loaded && state.roundSize > 0) state.finish()
-    }
+fun InboxPage(inbox: OpenQuestions?, nav: NavHostController, allowed: () -> Boolean) {
     val openLink = rememberLinkHandler(nav)
+    val connect = key(inbox?.workspaceId) { rememberQuestionConnect(inbox, allowed) }
+    InboxContent(inbox, allowed, { nav.navigate("conversation/${it.sessionId}") }, openLink, connect,
+        LocalAgentStore.current.channels.mapNotNull { c -> c.botId?.let { it to c.title } }.toMap(),
+        onOpenTask = { nav.navigate("conversation/$it") })
+}
+
+@Composable
+internal fun InboxContent(inbox: OpenQuestions?, allowed: () -> Boolean, onOpen: (BotQuestion) -> Unit,
+    openLink: (String) -> Unit, connect: (BotQuestion) -> Unit, chats: Map<String, String>,
+    onOpenTask: (String) -> Unit = {}) {
     val scope = rememberCoroutineScope()
-    if (index == null) {
-        if (inline && inbox.loaded && byId.isNotEmpty()) {
-            Box(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), contentAlignment = Alignment.Center) {
-                Text(stringResource(R.string.inbox_select_question), style = IosText.body, color = LocalMuted.current)
-            }
-        }
-        return
+    val detailsState = key(inbox?.workspaceId) { rememberSaveableStateHolder() }
+    val listState = key(inbox?.workspaceId) { rememberLazyListState() }
+    val questions = inbox?.waiting.orEmpty()
+    // Removing a group's newest card must not move the remaining cards past other groups.
+    var sourceOrder by rememberSaveable(inbox?.workspaceId) { mutableStateOf(arrayListOf<String>()) }
+    val positions = sourceOrder.withIndex().associate { it.value to it.index }
+    val groups = BotQuestions.grouped(questions).sortedBy { positions[it.first().sourceId] ?: Int.MAX_VALUE }
+    var round by rememberSaveable(inbox?.workspaceId) { mutableStateOf(arrayListOf<String>()) }
+    var cursor by rememberSaveable(inbox?.workspaceId) { mutableStateOf(0) }
+    fun review(cards: List<BotQuestion>) {
+        sourceOrder = ArrayList(groups.map { it.first().sourceId })
+        cursor = 0
+        round = ArrayList(cards.map { it.id })
     }
-    if (inline) BackHandler(onBack = state::finish)
-    val selected = byId.getValue(state.idAt(index))
-    val actions = state.actionScope
-    val secretInput = state.inputFor(selected)
-    fun openConversation(id: String) {
-        state.finish()
-        nav.navigate("conversation/${android.net.Uri.encode(id)}")
+    val byId = questions.associateBy { it.id }
+    // The order is fixed at entry. New arrivals wait for the next lap.
+    val index = (cursor until round.size).firstOrNull { round[it] in byId }
+    val selected = index?.let { byId[round[it]] }
+    fun finish() { round = arrayListOf(); cursor = 0 }
+    LaunchedEffect(inbox, selected, round) {
+        if (inbox?.loaded == true && selected == null && round.isNotEmpty()) finish()
     }
-    val content: @Composable () -> Unit = {
-        state.answerContent(selected.id) {
-            fun advance() { state.seek(index + 1) }
+    LaunchedEffect(index, selected?.id) {
+        if (index != null && cursor < index) cursor = index
+    }
+    if (inbox != null && selected != null) DecisionSheet(::finish) {
+        detailsState.SaveableStateProvider(selected.id) {
+            fun advance() { cursor = index + 1 }
             var linked by remember { mutableStateOf<ResolvedEntity?>(null) }
             fun openQuestionLink(url: String) {
                 val ref = EntityRef.from(url)?.takeIf { it.kind == EntityRef.Kind.decision }
                 if (ref == null) {
-                    state.finish()
+                    finish()
                     openLink(url)
                 } else scope.launch { linked = inbox.resolve(ref) }
             }
-            DecisionPage(selected, onClose = state::finish, onOpen = { openConversation(selected.sessionId) },
+            DecisionPage(selected, onClose = ::finish, onOpen = { finish(); onOpen(selected) },
                 onLink = ::openQuestionLink,
-                onAnswer = { if (allowed()) { inbox.answer(selected, it, actions, inInbox = true); advance() } },
-                onForm = { if (allowed()) { inbox.answer(selected, it, actions, inInbox = true); advance() } },
+                onAnswer = { if (allowed()) { inbox.answer(selected, it, scope, inInbox = true); advance() } },
+                onForm = { if (allowed()) { inbox.answer(selected, it, scope, inInbox = true); advance() } },
                 onConnect = { connect(selected) },
-                onDismiss = { if (allowed()) { inbox.dismiss(selected, it, actions); advance() } },
-                onLater = { if (allowed()) { inbox.snooze(selected, it, actions); advance() } },
-                position = if (state.roundSize > 1) stringResource(R.string.decision_card, index + 1, state.roundSize) else null,
-                onSkip = if (state.roundSize > 1) ::advance else null,
-                failure = inbox.failures[selected.id], askReason = true, inInbox = true, secretInput = secretInput)
+                onDismiss = { if (allowed()) { inbox.dismiss(selected, it, scope); advance() } },
+                onLater = { if (allowed()) { inbox.snooze(selected, it, scope); advance() } },
+                position = if (round.size > 1) stringResource(R.string.decision_card, index + 1, round.size) else null,
+                onSkip = if (round.size > 1) ::advance else null,
+                failure = inbox.failures[selected.id], askReason = true, inInbox = true)
             val entity = linked
             val token = if (entity == null) null else LocalAuthSession.current.token
             val team = inbox.workspaceId
             if (entity != null && token != null && team != null) {
-                EntitySheet(entity, token, team, onOpenTask = ::openConversation, onLink = ::openQuestionLink,
+                EntitySheet(entity, token, team, onOpenTask = { finish(); onOpenTask(it) }, onLink = ::openQuestionLink,
                     inbox = inbox to scope) { linked = null }
             }
         }
     }
-    if (inline) {
-        Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
-            Box(Modifier.widthIn(max = 720.dp).fillMaxSize().testTag("inbox-decision-pane")) { content() }
-        }
-    } else {
-        DecisionSheet(state::finish, content)
-    }
-}
-
-@Composable
-internal fun InboxPage(inbox: OpenQuestions?, nav: NavHostController, allowed: () -> Boolean) {
-    val selection = rememberInboxSelection(inbox)
-    InboxPage(inbox, selection, allowed, inline = false)
-    val connect = key(inbox?.workspaceId) { rememberQuestionConnect(inbox, allowed) }
-    InboxDecision(inbox, selection, nav, allowed, inline = false, connect = connect)
-}
-
-@Composable
-internal fun InboxPage(
-    inbox: OpenQuestions?,
-    state: InboxSelection,
-    allowed: () -> Boolean,
-    inline: Boolean,
-    onReview: () -> Unit = {},
-) {
-    val scope = rememberCoroutineScope()
-    val listState = key(inbox?.workspaceId) { rememberLazyListState() }
-    val questions = inbox?.waiting.orEmpty()
-    val chats = LocalAgentStore.current.channels.mapNotNull { c -> c.botId?.let { it to c.title } }.toMap()
-    // Removing a group's newest card must not move the remaining cards past other groups.
-    val positions = state.sourceOrder.withIndex().associate { it.value to it.index }
-    val groups = BotQuestions.grouped(questions).sortedBy { positions[it.first().sourceId] ?: Int.MAX_VALUE }
-    val selectedId = if (inline) state.activeIndex(questions.associateBy { it.id })?.let(state::idAt) else null
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).testTag("inbox")) {
         when {
@@ -297,15 +188,13 @@ internal fun InboxPage(
                         item(key = "source:${source.sourceId}") {
                             InboxSource(source, chats[source.sourceId], group.size,
                                 Modifier.padding(top = if (index == 0) 0.dp else InboxMetrics.groupGap)) {
-                                state.review(group, groups)
-                                onReview()
+                                review(group)
                             }
                         }
                         itemsIndexed(group, key = { _, it -> it.id }) { row, question ->
                             InboxRow(question, first = row == 0, last = row == group.lastIndex,
-                                failure = inbox.failures[question.id], selected = question.id == selectedId) {
-                                    state.review(listOf(question), groups)
-                                    onReview()
+                                failure = inbox.failures[question.id]) {
+                                    review(listOf(question))
                                 }
                         }
                     }
@@ -362,7 +251,7 @@ private fun InboxSource(question: BotQuestion, chat: String?, count: Int, modifi
  * group's first and last row, and a hairline under every row but the last.
  */
 @Composable
-private fun InboxRow(question: BotQuestion, first: Boolean, last: Boolean, failure: String?, selected: Boolean, onClick: () -> Unit) {
+private fun InboxRow(question: BotQuestion, first: Boolean, last: Boolean, failure: String?, onClick: () -> Unit) {
     val radius = NuphosRadius.cardCorner
     val shape = RoundedCornerShape(
         topStart = if (first) radius else 0.dp, topEnd = if (first) radius else 0.dp,
@@ -373,10 +262,7 @@ private fun InboxRow(question: BotQuestion, first: Boolean, last: Boolean, failu
     val separator = heading.copy(alpha = 0.08f)
     Box(
         Modifier.fillMaxWidth().padding(horizontal = InboxMetrics.margin).clip(shape).background(LocalChatCanvas.current)
-            .background(if (selected) heading.copy(alpha = 0.08f) else androidx.compose.ui.graphics.Color.Transparent)
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics { if (selected) this.selected = true }
-            .testTag("inbox-question"),
+            .clickable(role = Role.Button, onClick = onClick).testTag("inbox-question"),
     ) {
         Column(Modifier.fillMaxWidth().heightIn(min = InboxMetrics.rowHeight).padding(horizontal = InboxMetrics.inset),
             verticalArrangement = Arrangement.Center) {
