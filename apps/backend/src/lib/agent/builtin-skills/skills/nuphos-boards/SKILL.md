@@ -30,7 +30,7 @@ bash "$SCRIPT" "$TEAM_ID" DELETE "/$BOARD_ID"
 
 ## Page design
 
-Design the page as a finished product, not a data dump. Put the answer and any action needed first; use charts or bars for comparisons and fold detail away. Use a clear type scale, spacing and thin dividers rather than boxing everything in cards; make it work on a phone. Define your own colour variables for light and `[data-theme=dark]`. Everything is inline: unlike chat artifacts, a Board cannot load CDNs or web fonts.
+Design the page as a finished product, not a data dump. The first screen shows the conclusion and the actions needed, with no detail to scroll past; collapse detail by default in `<details>` (no `open`). Use charts or bars for comparisons. Use no rounded cards, shadows or tinted boxes, not even for the verdict: separate sections with lines, in black, white and grey plus a few semantic colours. Use a clear type scale and spacing, and make it work on a phone. Define your own colour variables for light and `[data-theme=dark]`. Everything is inline: unlike chat artifacts, a Board cannot load CDNs or web fonts.
 
 Insert item text with `textContent`, or escape it first; never put it into `innerHTML` as is.
 
