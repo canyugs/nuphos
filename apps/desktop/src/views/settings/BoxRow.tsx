@@ -146,7 +146,6 @@ export function BoxRow({
       <span className="mr-4 flex items-center gap-1.5 text-[12px] text-secondary">{stateLine}</span>
     ),
     busy,
-    here: thisComputer,
     onAdd: setup.add,
     onSelect,
     ...(own && { onSignIn: setup.signIn }),
@@ -163,7 +162,6 @@ export function BoxRow({
           away={away}
           dim={dim}
           busy={busy}
-          here={thisComputer}
           onSelect={onSelect}
           onAdd={setup.add}
           canAdd={state === 'running'}

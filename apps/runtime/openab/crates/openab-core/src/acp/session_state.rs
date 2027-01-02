@@ -134,6 +134,13 @@ impl SessionState {
             }
         });
     }
+    /// No turn is running: the state reads idle (the agent reported it, or nothing since a
+    /// successful session open) or interrupted.
+    pub(super) fn is_at_rest(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(state["state"].as_str(), Some("idle" | "interrupted"))
+    }
+
     /// Pressure eviction requires positive evidence that all work has finished.
     pub(super) fn idle_for_reclaim(&self) -> bool {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());

@@ -3,6 +3,7 @@ package ai.nuphos.android.session
 import ai.nuphos.android.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
@@ -21,21 +22,33 @@ class NewRuntimeStoreTest {
             ids += instanceId; gate?.await(); failure?.let { throw it }
             return CreatedRuntime(instanceId, "made", label)
         }
+        val acps = mutableListOf<Pair<String, CustomAcpDraft>>()
+        override suspend fun createCustomAcp(deviceId: String, label: String, draft: CustomAcpDraft): String { failure?.let { throw it }; acps += label to draft; return "acp" }
         override suspend fun discard(deviceId: String, instanceId: String) { discardFailure?.let { throw it }; removed += instanceId }
     }
     @Test fun providersReuseSignedOutAndAddAnotherAntigravity() {
         assertEquals(listOf("claude-code", "codex", "grok", "antigravity", "opencode", "dsh", "hermes", "pi", "cursor", "codebuddy", "minimax", "copilot", "omp"), NewRuntime.providers)
         assertEquals(setOf("dsh", "pi", "cursor", "codebuddy", "minimax", "copilot", "omp"), NewRuntime.previews)
-        assertTrue(NewRuntime.action(listOf(runtime(signedIn = false)), "codex") is NewRuntime.Action.SignIn)
+        assertTrue(NewRuntime.actions(listOf(runtime(signedIn = false)), "codex").single() is NewRuntime.Action.SignIn)
         // Each Antigravity has a home and an account of its own, so one already signed in
         // leaves room for another, as with every other provider.
-        assertEquals("A computer without Antigravity can add it", NewRuntime.Action.Create, NewRuntime.action(emptyList(), "antigravity"))
-        assertEquals(NewRuntime.Action.Create, NewRuntime.action(listOf(runtime()), "antigravity"))
+        assertEquals("A computer without Antigravity can add it", listOf(NewRuntime.Action.Create), NewRuntime.actions(emptyList(), "antigravity"))
+        assertEquals(listOf(NewRuntime.Action.Create), NewRuntime.actions(listOf(runtime()), "antigravity"))
         assertEquals("A computer with a signed-in Antigravity can add a second one",
-            NewRuntime.Action.Create, NewRuntime.action(listOf(runtime(provider = "antigravity")), "antigravity"))
-        assertTrue(NewRuntime.action(listOf(runtime(provider = "antigravity", signedIn = false)), "antigravity") is NewRuntime.Action.SignIn)
+            listOf(NewRuntime.Action.Create), NewRuntime.actions(listOf(runtime(provider = "antigravity")), "antigravity"))
+        assertTrue(NewRuntime.actions(listOf(runtime(provider = "antigravity", signedIn = false)), "antigravity").single() is NewRuntime.Action.SignIn)
         assertEquals("Codex 3", NewRuntime.defaultName(listOf(runtime(), runtime("codex 2")), "codex"))
         assertTrue(NewRuntime.nameTaken(listOf(runtime()), " codEX "))
+    }
+    @Test fun aWindowsComputerLeavesOutMacAndLinuxOnlyProviders() {
+        assertEquals(listOf("claude-code", "codex", "grok", "antigravity", "opencode", "dsh", "hermes", "pi", "omp"), NewRuntime.providersOn("win32"))
+        listOf("darwin", "linux", null).forEach { assertEquals(NewRuntime.providers, NewRuntime.providersOn(it)) }
+    }
+    @Test fun aComputerThatReportsWindowsRefusesCursor() = runTest {
+        val device = decodeRuntimeDevices(Json.parseToJsonElement("""{"devices":[{"deviceId":"pc","label":"PC","access":"owner","online":true,"platform":"win32"}]}""").jsonObject).single()
+        val store = NewRuntimeStore(Api(), this, device, { emptyList() }, { true }, {}, {})
+        store.choose("cursor"); assertNull(store.provider)
+        store.choose("codex"); assertEquals("codex", store.provider)
     }
     @Test fun anyoneARunningComputerIsListedForCanAddAndEmptyHostsAreListed() {
         assertTrue(host.canAddRuntime)
@@ -46,12 +59,51 @@ class NewRuntimeStoreTest {
         assertTrue(runtimeGroups(emptyList(), listOf(host)).isEmpty())
         assertEquals(host, runtimeGroups(emptyList(), listOf(host), includeEmptyDevices = true).single().device)
     }
+    private val ownComputer get() = host.copy(access = "owner", customAgentRemote = true)
+    private val program = CustomAcpDraft("/opt/agent", "--acp\n\n--fast", "TOKEN=a=b")
+    @Test fun customAcpIsOnlyForTheOwnerOfAComputerThatAllowsItAndHasNone() = runTest {
+        fun offered(device: RuntimeDevice, existing: List<AgentRuntime> = emptyList()): Boolean {
+            val store = NewRuntimeStore(Api(), this, device, { existing }, { true }, {}, {})
+            store.choose("custom")
+            assertEquals(store.offersCustomAcp, store.provider == "custom")
+            return store.offersCustomAcp
+        }
+        assertTrue(offered(ownComputer))
+        assertFalse(offered(ownComputer.copy(customAgentRemote = false)))
+        assertFalse(offered(ownComputer.copy(access = "manage")))
+        assertFalse(offered(ownComputer.copy(access = null)))
+        assertFalse(offered(ownComputer, listOf(runtime(provider = "custom"))))
+    }
+    @Test fun customAcpIsAddedOnceAndForgotten() = runTest {
+        val api = Api(); var done = 0
+        val store = NewRuntimeStore(api, this, ownComputer, { emptyList() }, { true }, {}, { done++ })
+        store.choose("custom"); assertFalse(store.canCreate)
+        store.acp = program; assertTrue(store.canCreate)
+        store.create(); advanceUntilIdle()
+        assertEquals(listOf("Custom ACP" to program), api.acps); assertEquals(1, done)
+        assertEquals("The form is cleared", CustomAcpDraft(), store.acp)
+        store.close(); advanceUntilIdle()
+        assertTrue("An added runtime is kept", api.removed.isEmpty()); assertTrue(api.ids.isEmpty())
+    }
+    @Test fun aRefusedCustomAcpSaysWhyAndReloadsTheList() = runTest {
+        val api = Api(); api.failure = RuntimeHttpFailure(504, "agent_instance_timeout", "The computer did not answer."); var reloads = 0
+        val store = NewRuntimeStore(api, this, ownComputer, { emptyList() }, { true }, {}, {}, { reloads++ })
+        store.choose("custom"); store.acp = program; store.create(); advanceUntilIdle()
+        assertEquals("The computer did not answer.", store.error); assertEquals(1, reloads); assertEquals(program, store.acp); assertFalse(store.busy)
+        store.cancel(); assertEquals(CustomAcpDraft(), store.acp)
+    }
     @Test fun existingSignInNeverDeletesAnInstance() = runTest {
         val api = Api(); var done = 0
         val store = NewRuntimeStore(api, this, host, { listOf(runtime(signedIn = false)) }, { true }, {}, { done++ })
         store.choose("codex"); assertEquals("old", store.runtime?.id)
         store.cancel(); advanceUntilIdle()
         assertEquals(1, done); assertTrue(api.ids.isEmpty()); assertTrue(api.removed.isEmpty())
+    }
+    @Test fun eachSignedOutRuntimeOfAProviderCanBeSignedIn() = runTest {
+        val two = listOf(runtime(signedIn = false), runtime("Codex 2", signedIn = false).copy(id = "second"))
+        assertEquals(two.map { NewRuntime.Action.SignIn(it) }, NewRuntime.actions(two, "codex"))
+        val store = NewRuntimeStore(Api(), this, host, { two }, { true }, {}, {})
+        store.choose("codex", store.actions("codex").last()); assertEquals("second", store.runtime?.id)
     }
     @Test fun cancellationDeletesOnlyCreatedReceiptAndSuccessKeepsIt() = runTest {
         val api = Api(); var done = 0

@@ -3,11 +3,14 @@ import { ObjectId } from 'mongodb'
 import { z } from 'zod'
 
 import { db } from '@/lib/db'
+import { isEnvelope, sealedFor } from '@/lib/identity/encryption'
+import { plaintextRefused } from '@/lib/team-encryption'
 
 import { getConversationBySessionId } from './db'
 import { attentionInputRequests } from './db/pending-decision'
 import { entityLink } from './entity-link'
 import { createReminder, reminders } from './reminders'
+import { wordsOf } from './title-schema'
 import { withLabel } from './tools-skilled/labeling'
 
 /** A note a Task (or Bot, which is a Task) keeps so it does not forget something. Open until `doneAt` is set. */
@@ -16,6 +19,7 @@ export type Todo = {
   userId: string
   teamId: string
   taskId: string
+  /** Sealed for the Task's conversation in an end-to-end encrypted team. */
   title: string
   createdAt: Date
   doneAt?: Date
@@ -89,8 +93,10 @@ export async function turnPending(teamId: string, taskId: string): Promise<strin
       openTodos(teamId, taskId, SHOWN),
     ])
     const inbox = conversation ? attentionInputRequests(conversation) : []
+    // Named, a title the computer cannot open says so instead of failing the turn.
+    const named = notes.map((note) => ({ ...note, title: sealedFor(taskId, note.title) }))
 
-    return pendingLine({ count: inbox.length, oldest: inbox[0]?.askedAt }, notes, total)
+    return pendingLine({ count: inbox.length, oldest: inbox[0]?.askedAt }, named, total)
   } catch {
     return null
   }
@@ -105,6 +111,8 @@ const DESCRIPTION =
 /** When a note's alarm rings if its writer names no time. */
 const DEFAULT_ALARM_MS = 24 * 3_600_000
 
+const MAX_TITLE = 300
+
 /** A note's alarm is found by its key, so the note needs no field for it. */
 const alarmKey = (id: ObjectId) => `todo-${id.toHexString()}`
 
@@ -116,7 +124,9 @@ export function createTodoTools(
   if (!teamId) return {}
   const shape = {
     action: z.enum(['add', 'done', 'list']),
-    title: z.string().trim().min(1).max(300).optional().describe('For add: what needs doing.'),
+    title: wordsOf(MAX_TITLE)
+      .optional()
+      .describe(`For add: what needs doing, in at most ${String(MAX_TITLE)} characters.`),
     id: z.string().length(24).optional().describe('For done: the to-do id from add or list.'),
     dueAt: z
       .string()
@@ -134,6 +144,9 @@ export function createTodoTools(
         execute: async ({ action, title, id, dueAt }) => {
           if (action === 'add') {
             if (!title) throw new Error('add needs a title.')
+            const refused = await plaintextRefused(teamId, title)
+
+            if (refused) throw new Error(refused)
             const todo: Todo = {
               _id: new ObjectId(),
               userId,
@@ -143,13 +156,16 @@ export function createTodoTools(
               createdAt: new Date(),
             }
 
+            // An alarm is stored in a message among other words, where no app opens a sealed title.
+            const words = isEnvelope(title) ? '' : `: ${title}`
+
             // The alarm first: a note it cannot be set for is not written.
             const { reminder } = await createReminder({
               userId,
               teamId,
               callerSessionId: taskId,
               kind: 'alarm',
-              text: `Alarm for note ${todo._id.toHexString()}: ${title}. Act on it, cross it off, or cross it off and add it again with a later dueAt.`,
+              text: `Alarm for note ${todo._id.toHexString()}${words}. Act on it, cross it off, or cross it off and add it again with a later dueAt.`,
               dueAt: dueAt ?? new Date(todo.createdAt.getTime() + DEFAULT_ALARM_MS).toISOString(),
               dedupeKey: alarmKey(todo._id),
             })

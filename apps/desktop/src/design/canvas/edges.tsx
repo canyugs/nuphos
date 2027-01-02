@@ -2,6 +2,7 @@ import { BaseEdge, EdgeLabelRenderer, getBezierPath } from '@xyflow/react'
 import { useState } from 'react'
 
 import { t } from '../../i18n'
+import { isImeEnter } from '../../lib/imeEnter'
 import { isImeEscape } from '../../lib/imeEscape'
 
 import { decodeText } from './helpers'
@@ -76,12 +77,7 @@ export function FlowLinkEdge({
               onChange={(e) => setDraft(e.target.value)}
               onBlur={finish}
               onKeyDown={(e) => {
-                if (
-                  e.key === 'Enter' &&
-                  !e.nativeEvent.isComposing &&
-                  e.nativeEvent.keyCode !== 229
-                )
-                  finish()
+                if (e.key === 'Enter' && !isImeEnter(e.nativeEvent)) finish()
                 if (e.key === 'Escape' && !isImeEscape(e.nativeEvent)) setEditing(false)
                 e.stopPropagation()
               }}
@@ -92,7 +88,7 @@ export function FlowLinkEdge({
           ) : label || selected ? (
             <span
               className="rounded-full border border-main bg-main px-2 py-0.5 text-[12px] text-secondary shadow-sm"
-              title={t('Double-click to edit')}
+              title={d.onLabelChange ? t('Double-click to edit') : undefined}
             >
               {label || t('Add label')}
             </span>

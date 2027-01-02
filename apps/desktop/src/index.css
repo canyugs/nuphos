@@ -225,34 +225,25 @@
 
   .cloud-logo-aws,
   .cloud-logo-github,
-  .cloud-logo-tailscale,
-  .cloud-logo-zeabur {
+  .cloud-logo-tailscale {
     display: inline-flex;
-  }
-
-  .cloud-logo-zeabur {
-    box-sizing: border-box;
-    padding: 2px;
   }
 
   .cloud-logo-aws-light,
   .cloud-logo-github-light,
-  .cloud-logo-tailscale-light,
-  .cloud-logo-zeabur-light {
+  .cloud-logo-tailscale-light {
     display: none;
   }
 
   html.light .cloud-logo-aws-dark,
   html.light .cloud-logo-github-dark,
-  html.light .cloud-logo-tailscale-dark,
-  html.light .cloud-logo-zeabur-dark {
+  html.light .cloud-logo-tailscale-dark {
     display: none;
   }
 
   html.light .cloud-logo-aws-light,
   html.light .cloud-logo-github-light,
-  html.light .cloud-logo-tailscale-light,
-  html.light .cloud-logo-zeabur-light {
+  html.light .cloud-logo-tailscale-light {
     display: block;
   }
 
@@ -364,16 +355,6 @@
     border-radius: var(--banner-radius) var(--banner-radius) 0 0;
   }
 
-  /* Extend the reply behind the status corners without moving either row's content. */
-  .composer-reply {
-    padding-block: 0.375rem;
-  }
-
-  .composer-reply:has(+ .composer-banner.is-open) {
-    padding-bottom: calc(0.375rem + var(--banner-radius));
-    margin-bottom: calc(-1 * var(--banner-radius));
-  }
-
   .composer-surface {
     box-shadow:
       inset 0 1px 0 var(--surface-inner-highlight),
@@ -441,45 +422,6 @@
 
   html.light .user-message-bubble {
     background-color: #000000;
-  }
-
-  /* The theme's own text and control colors under a second name, resolved on
-     <html> so they follow the theme. A bubble that pins --color-text-* to
-     white can hand the theme's values back with them. */
-  html {
-    --theme-text-primary: var(--color-text-primary);
-    --theme-text-secondary: var(--color-text-secondary);
-    --theme-text-tertiary: var(--color-text-tertiary);
-    --theme-line-control: var(--color-line-control);
-    --theme-state-selected: var(--color-state-selected);
-    --theme-state-hover: var(--color-state-hover);
-  }
-
-  /* Your post in a chat. It keeps .user-message-bubble, so chips, mentions and
-     its selectors work as in a conversation, and overrides only the fill and
-     the tokens that fill pins: a bubble a shade apart from an agent's
-     (state.selected), the text color at a step beyond its alpha, with the
-     theme's own text on it. One rule for both themes, a neutral warm gray;
-     blue is kept for links and data. The text stays at WCAG AA
-     (chatBubble.test.ts). `html` lifts it past `html.light .user-message-bubble`. */
-  html .user-message-bubble.chat-bubble-mine {
-    --color-text-base: var(--theme-text-primary);
-    --color-text-primary: var(--theme-text-primary);
-    --color-text-secondary: var(--theme-text-secondary);
-    --color-text-tertiary: var(--theme-text-tertiary);
-    color: rgb(var(--color-text-primary));
-    background-color: rgba(var(--color-text-primary), 0.21);
-  }
-
-  html .user-message-bubble.chat-bubble-mine a:not(.atlas-mention, .chat-resource-chip) {
-    text-decoration-color: rgba(var(--color-text-primary), 0.45);
-  }
-
-  /* A resource chip on the light fill takes the theme's controls back. */
-  html .user-message-bubble.chat-bubble-mine .chat-resource-chip {
-    --color-line-control: var(--theme-line-control);
-    --color-state-selected: var(--theme-state-selected);
-    --color-state-hover: var(--theme-state-hover);
   }
 
   .resource-meter {
@@ -797,7 +739,9 @@
     background-size: 220% 100%;
     background-clip: text;
     -webkit-background-clip: text;
-    animation: codex-shimmer 1.45s linear infinite;
+    /* 15 steps a second like the spinner (22 in 22/15 s): a smooth timing function repaints on
+       every display refresh for the whole turn. */
+    animation: codex-shimmer calc(22s / 15) steps(22) infinite;
   }
 
   .t-text-swap {
@@ -903,7 +847,8 @@
 
   /* Streamdown switches tokens to the dark theme with `dark:`, but the app themes
      with `html.light`, so apply the dark colors here. */
-  html:not(.light) .message-response [data-streamdown='code-block-body'] code > span > span {
+  html:not(.light) .message-response [data-streamdown='code-block-body'] code > span > span,
+  .user-message-bubble [data-streamdown='code-block-body'] code > span > span {
     color: var(--shiki-dark, var(--sdm-c, inherit));
   }
 
@@ -1008,21 +953,8 @@
     --md-fill: rgb(255 255 255 / 0.1);
   }
 
-  html .user-message-bubble.chat-bubble-mine {
-    --md-fill: rgba(var(--color-text-primary), 0.1);
-  }
-
-  /* Secondary text on your own post's fill falls under 4.5:1. */
-  html .user-message-bubble.chat-bubble-mine :is(.md-table th, .md-quote) {
-    @apply text-main;
-  }
-
   .user-message-bubble .md-table-actions {
     background: #2e2e2e;
-  }
-
-  html .user-message-bubble.chat-bubble-mine .md-table-actions {
-    background: rgb(var(--color-surface-sheet));
   }
 
   .agent-streaming-response:has(pre:last-child)::after,
@@ -1650,6 +1582,10 @@
 }
 .t-collapse[data-open='false'] {
   grid-template-rows: 0fr;
+}
+/* A closed row stays mounted, and an animation nobody sees still redraws the window. */
+.t-collapse[data-open='false'] .codex-shimmer-text {
+  animation: none;
 }
 .t-collapse > .t-collapse-inner {
   overflow: hidden;
@@ -2392,18 +2328,9 @@ html.platform-darwin:not(.window-fullscreen) .workspace-corner-titlebar {
   border-color: rgb(128 128 128 / 0.6);
 }
 
-/* The home page is text-selectable, so pressing a card's header to drag it
-   would start a selection. The header is the drag handle, never text to copy,
-   and nothing on the page selects while a card is moving. Unlayered, so these
-   win over the base layer's .selectable rule. */
+/* The header is the drag handle, never text to copy. */
 .home-card-drag,
 .home-card-drag * {
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-.selectable:has(.react-draggable-dragging, .resizing),
-.selectable:has(.react-draggable-dragging, .resizing) * {
   user-select: none;
   -webkit-user-select: none;
 }
@@ -2855,15 +2782,12 @@ html .attachment-active .attachment-tile,
   user-select: none;
 }
 /* The Task bubble is a strong fill in either theme: a gray wash stays visible on it. */
-html .user-message-bubble:not(.chat-bubble-mine) .attachment-chip {
+html .user-message-bubble .attachment-chip {
   background: rgba(128, 128, 128, 0.32);
 }
 /* The data blue fades into that wash, and it is also the chip's focus cue: use the bubble's text. */
-html .user-message-bubble:not(.chat-bubble-mine) .attachment-chip.attachment-active {
+html .user-message-bubble .attachment-chip.attachment-active {
   outline-color: rgb(var(--color-text-primary));
-}
-html .user-message-bubble.chat-bubble-mine .attachment-chip {
-  background: rgb(var(--color-surface-sheet, 255, 255, 255));
 }
 .attachment-chip-thumb {
   position: relative;

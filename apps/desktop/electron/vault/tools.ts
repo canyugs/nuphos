@@ -1,108 +1,129 @@
 // The Nuphos tools of an end-to-end encrypted team's agent session (nuphos/nuphos#7259). The
 // agent calls them over HTTP, not through its turn's socket, so its turn points them at a
-// loopback endpoint here. It forwards every request as it came, except that the text a messaging
-// tool carries has its keys redacted and is sealed for the conversation that stores it, and a name
-// a tool gives as names are. The posts of a chat the agent reads, what the desktop app answered a
-// call with, and names are opened. A call it cannot seal is answered here and never sent, so its
-// text does not leave unsealed whatever the backend checks.
+// loopback endpoint here. It forwards a call of a tool it knows with the fields it knows
+// (tool-fields.ts): the text a messaging tool carries has its keys redacted and is sealed for the
+// conversation that stores it, and a name a tool gives as names are. The posts of a chat the agent
+// reads, what the desktop app answered a call with, and names are opened. Any other call is
+// answered here and never sent.
 
 import { createHmac, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
 
-import { redactTokenShapesSync } from '../../../backend/src/lib/secrets/scan-sync.ts'
+import { BOT_INSTRUCTIONS_LIMIT } from '../../../backend/src/lib/agent/bot-persona.ts'
 
-import { NAME, holdsName, openPost, openRuns, sealField, sealName } from './envelope.ts'
+import { ANSWERED, CARDS, cardSealed } from './card-seal.ts'
+import { callProblem, callSealed, runsOnComputer } from './computer-call.ts'
+import { NAME, holdsName, newestVersion, openPost, openRuns } from './envelope.ts'
+import { fieldProblem, untitled } from './tool-fields.ts'
+import { textSealed } from './tool-text.ts'
 import { parse } from './turn-frames.ts'
 import { record } from './turn-seal.ts'
 
 import type { Fields } from './turn-seal.ts'
+import type { Bound, Keys } from './turns.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
-/** A turn's place and keys, with the conversation above it when the session is a Task's. */
-export type Sealing = {
-  teamId: string
-  conversationId: string
-  version: number
-  key: Buffer
-  keys: Map<number, Buffer>
-  parentId?: unknown
-}
-/** What a call's answer opens: the posts that name `chatId`, or the envelopes that name no place. */
-type Opens = { recordId: string; chatId?: string }
-type Tool = { field: string; at: (args: Fields, turn: Sealing) => unknown; unsealed?: string }
-
-const NAMING: Tool = { field: 'name', at: () => NAME }
-/** Each tool's text or name, the conversation it is stored in, and what it cannot carry. */
-const TEXT = new Map<string, Tool>([
-  ['send_message_to_thread', { field: 'prompt', at: (args) => args.threadId }],
-  // Nothing seals `decision`, the card a post carries.
-  ['channel_post', { field: 'text', at: (args) => args.channelId, unsealed: 'decision' }],
-  // Nothing seals `data`, which is stored and sent to webhooks.
-  ['report_task', { field: 'summary', at: (_, turn) => turn.parentId, unsealed: 'data' }],
-  ['update_self', NAMING],
-  ['create_bot', NAMING],
-  ['channel_create', NAMING],
+/**
+ * What a call's answer opens: the envelopes that name no place, as sealed for `recordId`, and the
+ * posts that name a chat: that one, or with `anyChat` whichever a transcript quotes.
+ */
+type Opens = { recordId: string; chatId?: string; anyChat?: boolean }
+/** Tools answered with text sealed for the turn's conversation: notes, reports, answers, what the app ran. */
+const OWN = new Set([
+  'todos',
+  'list_tasks',
+  'port_forward_start',
+  'port_forward_stop',
+  'port_forward_list',
+  ...ANSWERED,
 ])
-/** The tools the desktop app runs. It hands their answers back sealed for the turn's conversation. */
-const APP_RUN = new Set(['port_forward_start', 'port_forward_stop', 'port_forward_list'])
 const SERVERS = 'dev.openab/mcpServers'
-const HOP = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'content-length'])
+/** Headers of one connection, not passed on. Chromium's fetch throws on most, `sec-fetch-mode` too. */
+const HOP = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'content-length',
+  'sec-fetch-mode',
+])
 
 /** A JSON-RPC error answered here, in place of a call that would leave unsealed. */
 const refused = (id: unknown, message: string) => ({
   refusal: JSON.stringify({ jsonrpc: '2.0', id: id ?? null, error: { code: -32602, message } }),
 })
 
+function opensFor(name: string, args: Fields | undefined, turn: Bound): Opens | undefined {
+  if (name === 'channel_read' && typeof args?.channelId === 'string')
+    return { recordId: args.channelId, chatId: args.channelId }
+  if (name === 'read_conversation' && typeof args?.session_id === 'string')
+    return { recordId: args.session_id, anyChat: true }
+
+  return runsOnComputer(name) || OWN.has(name) ? { recordId: turn.conversationId } : undefined
+}
+
 /**
- * A tool call's body with its messaging text sealed, anything else as it came, or a refusal.
+ * A tool call's body with its messaging text sealed, another request's as it came, or a refusal.
  * `opens` is what its answer holds sealed for the agent to read.
  */
-function sealed(
-  body: string,
-  turn: Sealing,
-): { body: string; opens?: Opens } | { refusal: string } {
+function sealed(body: string, turn: Bound): { body: string; opens?: Opens } | { refusal: string } {
   const call = parse(body)
 
   // The backend reads some bodies JSON.parse does not, such as one with a byte order mark.
   if (!call || Array.isArray(call))
     return refused(null, 'Send one JSON-RPC call at a time in an encrypted team.')
   const params = record(call.params)
-  const args = record(params?.arguments)
-  const tool = TEXT.get(String(params?.name))
+  const args = record(params?.arguments ?? {})
+  const name = String(params?.name)
+  const run = runsOnComputer(name)
+  const opens = opensFor(name, args, turn)
 
-  if (params?.name === 'channel_read' && typeof args?.channelId === 'string')
-    return { body, opens: { recordId: args.channelId, chatId: args.channelId } }
-  if (APP_RUN.has(String(params?.name))) return { body, opens: { recordId: turn.conversationId } }
-  if (call.method !== 'tools/call' || !tool || !args) return { body }
-  const { field, at, unsealed } = tool
-  const text = args[field]
-  const recordId = at(args, turn)
+  if (call.method !== 'tools/call') return { body, opens }
+  if (!args) return refused(call.id, 'Pass `arguments` as an object.')
+  const unfit = fieldProblem(name, args) ?? (run ? callProblem(args) : undefined)
 
-  if (unsealed && args[unsealed] !== undefined)
-    return refused(call.id, `\`${unsealed}\` cannot be sealed: leave it out in an encrypted team.`)
-  // The backend refuses a blank one, which it could not tell once sealed.
-  if (text === undefined || (typeof text === 'string' && !text.trim())) return { body }
-  if (typeof text !== 'string' || typeof recordId !== 'string')
-    return refused(call.id, `\`${field}\` could not be sealed here, so nothing was sent.`)
-  const { teamId, version, key } = turn
-  const said = redactTokenShapesSync(text)
-  const value =
-    recordId === NAME
-      ? sealName(key, version, teamId, said.trim())
-      : sealField(key, version, { teamId, kind: 'message', recordId, field: 'text' }, said)
-  const sent = { ...call, params: { ...params, arguments: { ...args, [field]: value } } }
+  if (unfit) return refused(call.id, unfit)
+  const sent = (said: Fields) => ({
+    body: JSON.stringify({ ...call, params: { ...params, arguments: untitled(name, said) } }),
+    opens,
+  })
 
-  return { body: JSON.stringify(sent) }
+  if (run) return sent(callSealed(name, args, turn))
+  if (CARDS.has(name)) return sent(cardSealed(args, turn))
+  const { said = args, problem } = textSealed(name, args, turn)
+
+  return problem ? refused(call.id, problem) : sent(said)
 }
 
 /**
- * A tool's answer with its names and what it `opens` opened; an envelope for any other place stays
- * as it is. The answer carries its page twice, as JSON text and as the object itself.
+ * The most an agent gets of one text on another conversation's page, as the backend sends a sealed
+ * one whole. A group's instructions are on that page too, and may be this long.
  */
-function openedAnswer(answer: string, opens: Opens | undefined, { keys, teamId }: Sealing) {
+const clipped = (text: string) =>
+  text.length > BOT_INSTRUCTIONS_LIMIT
+    ? `${text.slice(0, BOT_INSTRUCTIONS_LIMIT)}… [truncated]`
+    : text
+
+/**
+ * A tool's answer with its names and what it `opens` opened; an envelope for any other place stays
+ * as it is. The answer carries its page twice, as JSON text and as the object itself. One sealed
+ * with a newer key than the turn began with has `load` look again.
+ */
+async function openedAnswer(
+  answer: string,
+  opens: Opens | undefined,
+  { keys: began, teamId }: Bound,
+  load: Keys,
+) {
   if (!opens && !holdsName(answer)) return answer
+  const version = newestVersion(answer)
+  const keys =
+    !version || began.has(version) ? began : await load(teamId, version).catch(() => began)
   const message = JSON.parse(answer) as Fields
   const result = record(message.result)
 
@@ -110,16 +131,22 @@ function openedAnswer(answer: string, opens: Opens | undefined, { keys, teamId }
   const open = (json: string) =>
     openRuns(json, (run, named) => {
       if (named === NAME) return openPost(keys, teamId, NAME, run)
-      if (!opens || named !== opens.chatId) return named ? `sealed-for:${named}:${run}` : run
-      const text = openPost(keys, teamId, opens.recordId, run)
+      if (!opens || (named !== opens.chatId && !opens.anyChat))
+        return named ? `sealed-for:${named}:${run}` : run
+      const whole = openPost(keys, teamId, named ?? opens.recordId, run)
+      const text = opens.anyChat ? clipped(whole) : whole
 
-      // openRuns escapes only a post that names its chat.
-      return named ? text : JSON.stringify(text).slice(1, -1)
+      // openRuns escapes only a post that names its chat. One that is all of a text is in no JSON.
+      return named || run === json ? text : JSON.stringify(text).slice(1, -1)
     })
   const block = (value: unknown) => {
-    const { text } = record(value) ?? {}
+    const { text, data } = record(value) ?? {}
 
-    return typeof text === 'string' ? { ...record(value), text: open(text) } : value
+    return {
+      ...record(value),
+      ...(typeof text === 'string' && { text: open(text) }),
+      ...(typeof data === 'string' && { data: open(data) }),
+    }
   }
 
   return JSON.stringify({
@@ -156,10 +183,10 @@ async function read(request: IncomingMessage) {
 }
 
 /** A loopback endpoint, listening from the first encrypted turn, for every session it routes. */
-export function toolsEndpoint() {
+export function toolsEndpoint(keys: Keys) {
   // An agent session's path stays put, so the agent is not respawned.
   const secret = randomBytes(32)
-  const routes = new Map<string, { url: string; turn: Sealing }>()
+  const routes = new Map<string, { url: string; turn: Bound }>()
   let port: Promise<number> | undefined
 
   async function forward(request: IncomingMessage, response: ServerResponse) {
@@ -195,7 +222,7 @@ export function toolsEndpoint() {
 
       if (call && answer.headers.get('content-type')?.startsWith('application/json')) {
         const text = await textOf(answer, () => out().write(' '))
-        const page = openedAnswer(text, call.opens, route.turn)
+        const page = await openedAnswer(text, call.opens, route.turn, keys)
 
         return out().end(page)
       }
@@ -225,7 +252,7 @@ export function toolsEndpoint() {
   }
 
   /** The turn's `_meta` with its nuphos-tools server at this endpoint, sealing for `turn`. */
-  return async function routed(meta: Fields | undefined, sessionId: string, turn: Sealing) {
+  return async function routed(meta: Fields | undefined, sessionId: string, turn: Bound) {
     const servers = meta?.[SERVERS]
 
     if (!Array.isArray(servers)) return meta

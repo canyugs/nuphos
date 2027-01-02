@@ -1,5 +1,6 @@
 import { isBot } from '@/lib/agent/db/read-state'
-import { appendMcpServerNotices } from '@/lib/mcp/declaration-budget'
+import { savedPick } from '@/lib/agent/db/settings-history'
+import { appendMcpServerNotices } from '@/lib/mcp/session-servers'
 
 import { previewSessionAccess } from './credentials-mcp'
 import { sessionMeta } from './openab-acp-session'
@@ -31,7 +32,6 @@ export async function sessionConfigRestoreContext(
       parentSessionId: conversation.parentSessionId,
       sessionHomeEpoch: conversation.sessionHomeEpoch,
       bot: isBot(conversation),
-      agentRuntime: provider,
     },
   )
   const systemPrompt = appendMcpServerNotices(
@@ -54,6 +54,7 @@ export async function sessionConfigRestoreContext(
       provider,
       env: access.runtimeEnv,
       defaults: storedPick(conversation.claudeCodePreview),
+      replacementDefaults: savedPick(conversation),
       workingDirectory: workspaceDirectory(conversation, conversation.runtimeId),
     }),
   }

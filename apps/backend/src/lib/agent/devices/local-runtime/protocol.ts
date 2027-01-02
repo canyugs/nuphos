@@ -8,10 +8,9 @@ import { localUsageSchema } from './usage-schema'
 
 import type { LocalAgentProvider } from './local-agent-providers'
 import type { TunnelPurpose } from './tunnel-purpose'
+import type { EncryptedTurn } from '@/lib/team-encryption'
 
-export type { LocalAgentProvider, TunnelPurpose }
-
-export { LOCAL_AGENT_PROVIDERS }
+export { LOCAL_AGENT_PROVIDERS, type LocalAgentProvider, type TunnelPurpose }
 
 const controlChoicesSchema = z
   .array(
@@ -77,6 +76,7 @@ const localAgentStatusSchema = z.object({
     loggedIn: z.boolean().nullable(),
     /** Signed in with an API key rather than an account; never the key itself. */
     apiKey: z.boolean().optional().catch(undefined),
+    customProvider: z.string().max(300).optional().catch(undefined), // Its host only.
     /** An added agent's CLI being installed by the computer, or why that failed. */
     installing: z.boolean().optional().catch(undefined),
     installError: z.string().max(500).optional().catch(undefined),
@@ -119,6 +119,7 @@ export const localRuntimeStatusSchema = z.object({
   /** Its own agents it lists, each removable for good; only these are reported. Without it, every CLI's default (#6501). */
   agentInventory: z.array(z.string()).optional(),
   agentReset: z.boolean().optional(),
+  customProviders: z.array(z.string().max(50)).max(20).optional().catch(undefined), // Takes `setCustomProvider`.
   instances: z
     .array(localAgentInstanceStatusSchema)
     .max(100)
@@ -142,6 +143,9 @@ export const localRuntimeStatusSchema = z.object({
   localBrowser: z.boolean().optional(),
   /** This computer's Desktop streams a dock browser tab to its owner's phone. */
   localBrowserView: z.boolean().optional(),
+  /** It opens and seals an encrypted team's tool calls, and settings and sign-in answers sent to it. */
+  sealedTools: z.boolean().optional(),
+  sealedSettings: z.boolean().optional(),
   /** This computer opens a conversation's desktop on request (`method: 'desktop'`), or its own screen (#5321), and serves it over WebRTC (`webrtc`, #7476). */
   desktopOpen: z.boolean().optional(),
   ownScreen: z.boolean().optional(),
@@ -165,6 +169,7 @@ export const localRuntimeStatusSchema = z.object({
     .object({ enabled: z.boolean(), stopDocker: z.boolean() })
     .optional()
     .catch(undefined),
+  customAgentRemote: z.boolean().optional().catch(undefined), // Its owner allows `setCustomAgent`.
   /** Desktops this computer runs for conversations (a Box: its one X display; a Mac: its screen, :0), once per session using it. */
   desktops: z
     .array(
@@ -233,8 +238,11 @@ export type BackendFrame =
       purpose: TunnelPurpose
       provider?: LocalAgentProvider
       instanceId?: string
+      teamId: string
       /** The computer may send this stream's bytes in binary frames (`parseFrame`); an older one ignores it. */
       binary?: true
+      /** The encrypted conversation this tool call is sealed for. */
+      e2e?: EncryptedTurn
     }
   | { t: 'data'; s: string; d: string }
   | { t: 'close'; s: string; reason?: string }
@@ -257,6 +265,7 @@ export type HolderMessage =
       purpose: TunnelPurpose
       provider?: LocalAgentProvider
       instanceId?: string
+      e2e?: EncryptedTurn
     }
   /** `conn` names the tunnel the stream opened on; a replica from before it was added sends none. */
   | { t: 'data'; s: string; d: string; conn?: string }
@@ -265,8 +274,8 @@ export type HolderMessage =
   | { t: 'revoke' }
   /** A session or token of the owner ended: check this tunnel's sign-in again. */
   | { t: 'recheck' }
-  /** Close what one person opened, of every team or only `teamId`'s; the tunnel and everyone else's streams stay. */
-  | { t: 'revoke-actor'; actorId: string; teamId?: string }
+  /** Close what one person opened, of every team or only `teamId`'s; without a person, what an encrypted team does without (`UNSEALED`). */
+  | { t: 'revoke-actor'; actorId?: string; teamId?: string }
   /** The holder's own echo, proving its subscription still delivers. */
   | { t: 'ping'; conn: string }
   | { t: 'metrics'; conn: string; leaseMs: number }

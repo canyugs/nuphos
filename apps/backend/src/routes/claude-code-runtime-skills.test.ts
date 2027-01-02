@@ -1,3 +1,5 @@
+import { promises as fs } from 'node:fs'
+
 import { describe, expect, spyOn, test } from 'bun:test'
 import { Hono } from 'hono'
 
@@ -18,14 +20,14 @@ const bob = '64f1a2b3c4d5e6f7a8b9c0d3'
 let conversations: Record<string, unknown>[] = []
 
 useDb({
-  db: (() => ({
+  db: () => ({
     collection: () => ({
       findOne: async ({ sessionId, userId, teamId }: Record<string, unknown>) =>
         conversations.find(
           (doc) => doc.sessionId === sessionId && doc.userId === userId && doc.teamId === teamId,
         ) ?? null,
     }),
-  })) as unknown as typeof dbActual.db,
+  }),
 })
 
 const app = new Hono()
@@ -53,7 +55,7 @@ describe('Claude runtime skills route', () => {
     expect(response.status).toBe(200)
     expect(bundle.revision).toHaveLength(64)
     expect(paths.has('architecture-diagram/SKILL.md')).toBe(true)
-    expect(paths.has('nuphos-dashboards/SKILL.md')).toBe(true)
+    expect(paths.has('nuphos-dashboards/SKILL.md')).toBe(false)
     expect(paths.has('nuphos-boards/SKILL.md')).toBe(true)
     expect(paths.has('nuphos-boards/scripts/boards-api.sh')).toBe(true)
     expect(paths.has('plan/SKILL.md')).toBe(false)
@@ -186,6 +188,89 @@ describe('Claude runtime skills route', () => {
     } finally {
       Object.assign(config.skillsStore.s3, saved)
       await server.stop(true)
+    }
+  })
+
+  test('a sync that hangs does not hold a request for a cached bundle', async () => {
+    const teamId = `team-stall-${String(Date.now())}`
+    let stalled = false
+    const release = Promise.withResolvers<void>()
+    const store = {
+      listUnderPrefix: async (prefix: string) => {
+        if (stalled) await release.promise
+
+        return prefix.startsWith('teams/')
+          ? [{ key: `${prefix}kept/SKILL.md`, etag: 'e1', size: 7, lastModified: new Date(0) }]
+          : []
+      },
+      getObjectBody: () => Promise.resolve(Buffer.from('# kept\n')),
+    } as unknown as skillsS3.SkillsS3Client
+    const spies = [
+      spyOn(skillsS3, 'isSkillsS3Configured').mockReturnValue(true),
+      spyOn(skillsS3, 'getSkillsStore').mockReturnValue(store),
+    ]
+    const warnings = spyOn(console, 'warn')
+    const headers = { Authorization: `Bearer ${mintRuntimeSkillsToken(teamId)}` }
+
+    try {
+      const etag = (await app.request(`/skills/${teamId}`, { headers })).headers.get('ETag') ?? ''
+
+      stalled = true
+      const started = Date.now()
+      const held = await app.request(`/skills/${teamId}`, {
+        headers: { ...headers, 'If-None-Match': etag },
+      })
+
+      expect(held.status).toBe(304)
+      // Inside the 5s a runtime gives the request.
+      expect(Date.now() - started).toBeLessThan(4_500)
+      release.resolve()
+      await Bun.sleep(50)
+      expect(warnings.mock.calls.flat().join('\n')).toContain(`sync of teams/${teamId} took`)
+    } finally {
+      release.resolve()
+      warnings.mockRestore()
+      for (const spy of spies) spy.mockRestore()
+    }
+  }, 10_000)
+
+  test('requests arriving after a skill changed share one read of the tree', async () => {
+    const teamId = `team-shared-${String(Date.now())}`
+    let etag = 'e1'
+    const store = {
+      listUnderPrefix: (prefix: string) =>
+        Promise.resolve(
+          prefix.startsWith('teams/')
+            ? [{ key: `${prefix}shared/SKILL.md`, etag, size: 2, lastModified: new Date(0) }]
+            : [],
+        ),
+      getObjectBody: () => Promise.resolve(Buffer.from(etag)),
+    } as unknown as skillsS3.SkillsS3Client
+    const spies: { mockRestore: () => void }[] = [
+      spyOn(skillsS3, 'isSkillsS3Configured').mockReturnValue(true),
+      spyOn(skillsS3, 'getSkillsStore').mockReturnValue(store),
+    ]
+    const headers = { Authorization: `Bearer ${mintRuntimeSkillsToken(teamId)}` }
+    const fetchBundle = () => app.request(`/skills/${teamId}`, { headers })
+
+    try {
+      await fetchBundle()
+      etag = 'e2'
+      const reads = spyOn(inject, 'collectSkillFiles')
+      const copies = spyOn(fs, 'cp')
+
+      spies.push(reads, copies)
+      const answers = await Promise.all([fetchBundle(), fetchBundle(), fetchBundle()])
+      const bundles = await Promise.all(answers.map((answer) => answer.text()))
+
+      expect(new Set(bundles).size).toBe(1)
+      // Recursive calls pass a subdirectory; a read of a whole tree does not.
+      expect(reads.mock.calls.filter(([, sub]) => !sub)).toHaveLength(1)
+      expect(
+        copies.mock.calls.filter(([source]) => String(source).endsWith('shared')),
+      ).toHaveLength(1)
+    } finally {
+      for (const spy of spies) spy.mockRestore()
     }
   })
 
@@ -324,4 +409,52 @@ describe('Claude runtime skills route', () => {
     expect(await personal.json()).toMatchObject({ scope: 'personal', files: [] })
     expect(await anonymous.json()).toEqual({ scope: 'personal', revision: 'none', files: [] })
   })
+
+  test('a request answered during a slow download gets the cached version whole', async () => {
+    const teamId = `team-slow-${String(Date.now())}`
+    const userId = '64f1a2b3c4d5e6f7a8b9c0d4'
+    let version = 'v1'
+    const release = Promise.withResolvers<void>()
+    const store = {
+      listUnderPrefix: (prefix: string) =>
+        Promise.resolve(
+          ['SKILL.md', 'scripts/run.sh'].map((file) => ({
+            key: `${prefix}mine/${file}`,
+            etag: version,
+            size: 2,
+            lastModified: new Date(0),
+          })),
+        ),
+      getObjectBody: async (key: string) => {
+        const body = Buffer.from(version)
+
+        if (version === 'v2' && key.endsWith('run.sh')) await release.promise
+
+        return body
+      },
+    } as unknown as skillsS3.SkillsS3Client
+    const spies = [
+      spyOn(skillsS3, 'isSkillsS3Configured').mockReturnValue(true),
+      spyOn(skillsS3, 'getSkillsStore').mockReturnValue(store),
+    ]
+    const headers = { Authorization: `Bearer ${mintRuntimeSkillsToken(teamId, userId)}` }
+    const contents = async () => {
+      const response = await app.request(`/skills/${teamId}?scope=personal`, { headers })
+      const { files } = (await response.json()) as { files: { contentBase64: string }[] }
+
+      return files.map((file) => Buffer.from(file.contentBase64, 'base64').toString())
+    }
+
+    try {
+      expect(await contents()).toEqual(['v1', 'v1'])
+      version = 'v2'
+      expect(await contents()).toEqual(['v1', 'v1'])
+      release.resolve()
+      await Bun.sleep(50)
+      expect(await contents()).toEqual(['v2', 'v2'])
+    } finally {
+      release.resolve()
+      for (const spy of spies) spy.mockRestore()
+    }
+  }, 10_000)
 })

@@ -146,6 +146,10 @@
     <string name="shell_voice_transcribe_send">转写并发送</string>
     <string name="shell_voice_subscription">语音输入包含在 Nuphos 订阅方案中。</string>
     <string name="shell_voice_not_on_server">此服务器未提供语音输入。</string>
+    <string name="shell_voice_transcription_quota_exhausted">服务器的语音转文字额度已用完。这段录音未转成文字，请改用打字。你不需要升级个人方案。</string>
+    <string name="shell_voice_transcription_busy">语音输入目前繁忙，请稍等片刻再试。</string>
+    <string name="shell_voice_transcription_timeout">语音转文字超时，请重试。</string>
+    <string name="shell_voice_transcription_unavailable">语音转文字暂时不可用，请稍后再试。</string>
     <string name="shell_voice_prompt_save_failed">无法保存提示词。</string>
     <string name="shell_voice_prompt">转写提示词</string>
     <string name="shell_voice_reset_prompt">重置提示词</string>
@@ -161,6 +165,10 @@
     <string name="shell_desktop_type_on">在桌面上输入</string>
     <string name="shell_inbox_snoozed">已推迟</string>
     <string name="shell_inbox_unsnooze">取消推迟</string>
+    <string name="shell_inbox_mentions">提到你</string>
+    <string name="shell_inbox_mention_someone">有人</string>
+    <string name="shell_inbox_mention_in">在 %1$s</string>
+    <string name="shell_inbox_mentions_more">再显示 %1$d 条</string>
     <string name="shell_terms_agreement">继续即表示你同意我们的%1$s和%2$s。</string>
     <string name="shell_terms_of_service">服务条款</string>
     <string name="shell_privacy_policy">隐私政策</string>
@@ -176,6 +184,8 @@
     <string name="shell_two_factor_recovery_body">输入你在开启双重验证时保存的任一恢复码。</string>
     <string name="shell_step_up_title">确认是你本人</string>
     <string name="shell_step_up_body">请输入验证器 App 中的验证码以继续。</string>
+    <string name="shell_step_up_email_body">此操作需要近期登录过。请输入发送到 %1$s 的 6 位数验证码。</string>
+    <string name="shell_step_up_no_new_code">没有发送新的验证码。如果你刚收到验证码，请输入那一个，或稍后再试。</string>
     <string name="shell_step_up_continue">继续</string>
     <string name="inbox_select_question">选择要回答的问题</string>
 </resources>

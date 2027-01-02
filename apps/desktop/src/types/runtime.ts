@@ -74,6 +74,8 @@ export type LocalRuntimeSummary = {
   signedIn: boolean | null
   /** Someone lost access since it was signed in; only a sign-in through Nuphos renews it. */
   signInEnded?: true
+  /** The provider refused its last turn's sign-in: read as signed out, though a message can try it. */
+  signInRefused?: true
   /** Why the runtime CLI failed its existing startup probe. */
   probeError?: string
   /** Who signed it in through Nuphos, and when, while it is signed in. */
@@ -118,6 +120,10 @@ export type RuntimeQuotaWindow = {
   label: string
   usedPercent: number
   resetsAt: string | null
+  /** How long the window runs: 168 is a week. Older backends leave it and `scope` out. */
+  hours?: number
+  /** The model or model family it is metered for, when not the whole account. */
+  scope?: string
   /** A window measured in money, as a Box's free credit is: what is left, in US dollars. */
   remainingUsd?: number
   /** What that money window started at. Older backends leave it out. */

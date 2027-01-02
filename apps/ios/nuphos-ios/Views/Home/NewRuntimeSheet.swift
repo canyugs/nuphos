@@ -57,7 +57,7 @@ struct NewRuntimeSheet: View {
         }
         .task {
             guard let preselected, provider == nil, signingIn == nil else { return }
-            let action = NewRuntime.action(existing, preselected)
+            let action = NewRuntime.actions(existing, preselected)[0]
             choose(preselected, action)
             if case .create = action { create(preselected) }
         }
@@ -69,11 +69,19 @@ struct NewRuntimeSheet: View {
     private var providers: some View {
         List {
             Section {
-                ForEach(NewRuntime.providers, id: \.rawValue) { candidate in
-                    let action = NewRuntime.action(existing, candidate)
-                    Button { choose(candidate, action) } label: { row(candidate, action) }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("provider-\(candidate.rawValue)")
+                ForEach(NewRuntime.providers(on: device.platform), id: \.rawValue) { candidate in
+                    let actions = NewRuntime.actions(existing, candidate)
+                    ForEach(actions, id: \.self) { action in
+                        Button { choose(candidate, action) } label: { row(candidate, action, named: actions.count > 1) }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("provider-\(candidate.rawValue)")
+                    }
+                }
+                if CustomACP.offered(on: device, existing: existing) {
+                    NavigationLink {
+                        CustomACPView(team: team, device: device) { dismiss() }
+                    } label: { row(.custom, .create) }
+                    .accessibilityIdentifier("provider-custom")
                 }
             } header: {
                 Text(device.label)
@@ -88,20 +96,23 @@ struct NewRuntimeSheet: View {
         .toolbar { ToolbarItem(placement: .cancellationAction) { CancelToolbarButton { dismiss() } } }
     }
 
-    private func row(_ candidate: RuntimeInstance.Provider, _ action: NewRuntime.Action) -> some View {
+    private func row(_ candidate: RuntimeInstance.Provider, _ action: NewRuntime.Action, named: Bool = false) -> some View {
         HStack(spacing: 12) {
             ProviderIcon(provider: candidate, size: 30)
-            Text(title(candidate, action)).font(.system(size: 15)).foregroundStyle(Theme.heading)
+            Text(title(candidate, action, named: named)).font(.system(size: 15)).foregroundStyle(Theme.heading)
             Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
     }
 
-    /// What the row offers: signing in the one this computer has, else adding one.
-    private func title(_ candidate: RuntimeInstance.Provider, _ action: NewRuntime.Action) -> String {
-        let label = RuntimeInstance.Provider.name(candidate.rawValue)
+    /// What the row offers: signing in one this computer has, by its own name when there are more, else adding one.
+    private func title(_ candidate: RuntimeInstance.Provider, _ action: NewRuntime.Action, named: Bool) -> String {
+        var label = RuntimeInstance.Provider.name(candidate.rawValue)
 
-        if case .signIn = action { return String(localized: "Sign in to \(label)") }
+        if case .signIn(let id) = action {
+            if named, let runtime = existing.first(where: { $0.id == id }) { label = SelectorBox.agentName(runtime) }
+            return String(localized: "Sign in to \(label)")
+        }
 
         return NewRuntime.previews.contains(candidate) ? String(localized: "\(label) · Preview") : label
     }
@@ -179,7 +190,7 @@ struct NewRuntimeSheet: View {
             id: created.runtimeId, provider: candidate,
             label: String(localized: "\(created.label) on \(device.label)"),
             status: .active, kind: "local",
-            local: .init(ownerUserId: "", deviceId: device.deviceId, deviceLabel: device.label, signedIn: false))
+            local: .init(ownerUserId: "", deviceId: device.deviceId, deviceLabel: device.label, signedIn: false, instanceId: created.instanceId))
     }
 
     // MARK: - Actions

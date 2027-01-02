@@ -262,6 +262,26 @@ while IFS= read -r line; do
 done
 "##;
 
+/// Loses the session on the first prompt; the agent started to restore it never answers.
+const LOST_THEN_STUCK_AGENT: &str = r##"#!/bin/sh
+if [ -e "$0.lost" ]; then : > "$0.restarting"; exec sleep 60; fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"name":"fake","version":"0"},"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess_fake"}}\n' "$id"
+      ;;
+    *'"session/prompt"'*)
+      : > "$0.lost"
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"Resource not found"}}\n' "$id"
+      ;;
+  esac
+done
+"##;
+
 struct Fixture {
     router: AdapterRouter,
     channel: ChannelRef,
@@ -752,9 +772,11 @@ while IFS= read -r line; do
     *'"session/new"'*)
       n=$(cat new_count 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > new_count
       echo "new $n" >> calls
+      printf '%s\n' "$line" >> new_requests
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess_new%s"}}\n' "$id" "$n" ;;
     *'"session/load"'*)
       echo "load" >> calls
+      printf '%s\n' "$line" >> load_requests
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Internal error","data":{"details":"thread 3f2a already has an active writer"}}}\n' "$id" ;;
   esac
 done
@@ -824,6 +846,79 @@ async fn acp_a_failed_load_continues_in_a_new_session() {
         .await
         .unwrap();
     assert!(reset, "the user must see the session-reset banner");
+}
+
+// The lost session ran a fallback model, which `runtimeDefaults` names. Its replacement starts on
+// the pick the client sent beside it (#9607); the first session and a restore do not.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_a_replacement_session_starts_on_the_replacement_defaults() {
+    let _guard = env_lock();
+    let key = "acp:load-replaced";
+    let fx = setup_with_timeout("acp", key, FAILING_LOAD_AGENT, 1).await;
+    kill_agent_with_a_timed_out_turn(&fx, key).await;
+    let meta = serde_json::json!({
+        "ai.nuphos/runtimeDefaults": {"model": "fallback"},
+        "ai.nuphos/replacementDefaults": {"model": "picked"},
+    });
+
+    fx.router
+        .pool()
+        .get_or_create(key, None, &[], Some(&meta))
+        .await
+        .unwrap();
+
+    let sent = std::fs::read_to_string(fx._tmp.path().join("new_requests")).unwrap();
+    let replacement: serde_json::Value =
+        serde_json::from_str(sent.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        replacement["params"]["_meta"]["ai.nuphos/runtimeDefaults"],
+        serde_json::json!({"model": "picked"}),
+    );
+    // The restore still names what the lost session ran.
+    let loaded = std::fs::read_to_string(fx._tmp.path().join("load_requests")).unwrap();
+    let restore: serde_json::Value = serde_json::from_str(loaded.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        restore["params"]["_meta"]["ai.nuphos/runtimeDefaults"],
+        serde_json::json!({"model": "fallback"}),
+    );
+}
+
+// The client that resends a replaced session's prompt with the history gets it back unrun, once
+// (#9607).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_a_replaced_session_hands_the_prompt_back_when_asked_to() {
+    let _guard = env_lock();
+    let key = "acp:load-refused";
+    let fx = setup_with_timeout("acp", key, FAILING_LOAD_AGENT, 1).await;
+    kill_agent_with_a_timed_out_turn(&fx, key).await;
+    let meta = serde_json::json!({"ai.nuphos/refuseReplacedPrompt": true});
+    fx.router
+        .pool()
+        .get_or_create(key, None, &[], Some(&meta))
+        .await
+        .unwrap();
+    let recorder = Arc::new(RecordingAdapter::new(false));
+    let adapter: Arc<dyn ChatAdapter> = recorder.clone();
+
+    run_turn(&fx, &adapter, key).await;
+
+    assert_eq!(
+        recorder.calls(),
+        vec![Call::Failure {
+            partial: String::new(),
+            error: "Session replaced; the prompt was not run".into(),
+        }],
+    );
+    // The resend reaches the agent, which never answers it.
+    run_turn(&fx, &adapter, key).await;
+    assert!(
+        matches!(recorder.calls().last(), Some(Call::Failure { error, .. })
+            if error.contains("inactivity timeout")),
+        "{:?}",
+        recorder.calls()
+    );
 }
 
 // Stop answers a relayed permission request `cancelled` (gateway); the agent itself must
@@ -1165,6 +1260,37 @@ async fn acp_prompt_answered_session_not_found_restores_it_and_runs_once_more() 
     );
 }
 
+// claude-agent-acp answers every prompt for a session whose SDK stream has ended with this, until
+// the session is loaded again.
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_prompt_for_an_ended_session_restores_it_and_runs_once_more() {
+    let _guard = env_lock();
+    let agent = SESSION_GONE_ONCE_AGENT.replace(
+        r#"{"code":-32002,"message":"Resource not found: sess_fake","data":{"uri":"sess_fake"}}"#,
+        r#"{"code":-32603,"message":"Internal error: The Claude Agent session has ended. Please start a new session."}"#,
+    );
+    assert_ne!(agent, SESSION_GONE_ONCE_AGENT);
+    let fx = setup_with_agent_and_streaming("acp", "acp:ended-session-once", &agent, false).await;
+    let recorder = Arc::new(RecordingAdapter::new(false));
+    let adapter: Arc<dyn ChatAdapter> = recorder.clone();
+
+    run_turn(&fx, &adapter, "acp:ended-session-once").await;
+
+    let calls = recorder.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::Failure { .. })),
+        "the ended session failed the turn: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call, Call::Terminal { content, .. } if content == "loaded")),
+        "the turn did not run on the loaded session: {calls:?}"
+    );
+}
+
 // codex-acp answers a prompt for a session it does not hold with invalid params that name the
 // session. That is the same loss, so the turn restores the session and runs once more too.
 #[tokio::test(flavor = "multi_thread")]
@@ -1234,5 +1360,35 @@ async fn acp_stop_ends_an_agent_that_ignores_it_and_keeps_sending_updates() {
     assert!(
         ended.is_ok(),
         "a stopped agent that keeps sending updates must end about 30 s after Stop"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_a_lost_session_restarts_ends_the_turn_as_cancelled() {
+    let _guard = env_lock();
+    let key = "acp:stop-restart";
+    let fx = setup_with_agent("acp", key, LOST_THEN_STUCK_AGENT).await;
+    let recorder = Arc::new(RecordingAdapter::new(false));
+    let adapter: Arc<dyn ChatAdapter> = recorder.clone();
+    let restarting = fx._tmp.path().join("fake_agent.sh.restarting");
+    let stop = async {
+        while !restarting.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // There is no session to cancel yet, so only the Stop itself is recorded.
+        let _ = fx.router.pool().cancel_session(key).await;
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(run_turn(&fx, &adapter, key), stop)
+    })
+    .await
+    .expect("Stop must end the restart");
+
+    assert_eq!(
+        recorder.calls(),
+        [Call::Terminal {
+            content: String::new(),
+            stop_reason: Some("cancelled".into()),
+        }]
     );
 }

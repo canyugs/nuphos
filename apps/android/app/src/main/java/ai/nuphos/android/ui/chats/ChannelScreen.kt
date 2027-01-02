@@ -7,6 +7,7 @@ import ai.nuphos.android.model.splitAtTables
 import ai.nuphos.android.model.TextSegment
 import ai.nuphos.android.ui.components.NuphosFadeEdge
 import ai.nuphos.android.ui.components.nuphosBackdropSource
+import ai.nuphos.android.ui.components.nuphosClearOfTopBar
 import ai.nuphos.android.ui.components.NuphosAlertDialog
 import ai.nuphos.android.ui.components.NuphosDialogButton
 import ai.nuphos.android.ui.components.NuphosScaffold
@@ -132,6 +133,7 @@ import ai.nuphos.android.model.botFace
 import ai.nuphos.android.model.TransferUpload
 import ai.nuphos.android.data.TransferDownloads
 import ai.nuphos.android.session.AiAccess
+import ai.nuphos.android.session.ChannelSearch
 import ai.nuphos.android.session.ChannelSession
 import ai.nuphos.android.ui.LocalAgentStore
 import ai.nuphos.android.ui.LocalAuthSession
@@ -173,14 +175,16 @@ fun ChannelScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     // Only while on screen and in the foreground: polled every 4 s like Desktop and iOS, and read
     // up to its newest activity. Coming back reads it at once and marks what arrived meanwhile.
+    // One opened at an older message is read once its reader gets down to the newest.
     LaunchedEffect(session, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             launch { session.poll() }
-            snapshotFlow { session.activitySeq to session.reads }.collect {
-                session.readUpToNewest { seq -> store.markChannelRead(session.teamId, session.channelId, seq) }
+            snapshotFlow { Triple(session.activitySeq, session.reads, ChannelPostJump.isBehind(session.channelId)) }.collect { (_, _, behind) ->
+                if (!behind) session.readUpToNewest { seq -> store.markChannelRead(session.teamId, session.channelId, seq) }
             }
         }
     }
+    LeaveJump(session.channelId, lifecycle)
     val viewerId = auth.user?.id
     // Which of this chat's agents are in a turn, checked every 3 s, only while on screen.
     LaunchedEffect(store, session, lifecycle) {
@@ -282,6 +286,14 @@ fun ChannelScreen(
     var showMembers by remember(session.channelId) { mutableStateOf(false) }
     val members = remember(session, auth.token) { auth.token?.let { ai.nuphos.android.session.ChannelMembers(ai.nuphos.android.session.ChannelMembers.Api(it, session.teamId, session), viewerId) { session.ownerId ?: if (session.isOwner) viewerId else null } } }
     val leftNotice = stringResource(R.string.chats_members_left, session.title)
+    var search by remember(session.channelId) { mutableStateOf<ChannelSearch?>(null) }
+    search?.let { found ->
+        ChannelSearchSheet(found, onPick = { id ->
+            session.showOlder(found.postsAround(id))
+            ChannelPostJump.pending[session.channelId] = id
+            search = null
+        }) { search = null }
+    }
     if (showMembers && members != null) ChannelMembersSheet(members, session.title, session.agents, viewerId,
         yourBots = store.addableBots,
         teamName = store.selectedTeam?.name, canSend = !session.readOnly,
@@ -416,13 +428,16 @@ fun ChannelScreen(
                 softEdge = true,
                 navigation = { ai.nuphos.android.ui.components.NuphosBackButton(onClick = onBack, contentDescription = stringResource(R.string.chats_back)) },
                 actions = {
-                    // One ⋯ for the Bot's own Task and its desktop, as on iOS. The Dock opens from Work tools in the Task's own menu.
+                    // One ⋯ for search, the Bot's own Task and its desktop, as on iOS. The Dock opens from Work tools in the Task's own menu.
                     val canDesktop = bot?.canOpenDesktop == true
-                    if (openBotTask != null || canDesktop) Box {
+                    Box {
                         var more by remember { mutableStateOf(false) }
                         ai.nuphos.android.ui.components.NuphosMoreButton(onClick = { more = true }, contentDescription = stringResource(R.string.chats_more_actions),
                             modifier = Modifier.testTag("chat-more"))
                         NuphosMenu(expanded = more, onDismissRequest = { more = false }) {
+                            NuphosMenuItem(text = stringResource(R.string.chats_search),
+                                leadingIcon = { Icon(painterResource(R.drawable.members_search), null, Modifier.size(18.dp), tint = it) },
+                                onClick = { more = false; search = session.search() }, modifier = Modifier.testTag("chat-search"), enabled = session.loaded)
                             if (openBotTask != null) NuphosMenuItem(text = stringResource(R.string.chat_task_fallback_title),
                                 leadingIcon = { Icon(painterResource(R.drawable.bot_task), null, Modifier.size(18.dp), tint = it) },
                                 onClick = { more = false; openBotTask() }, modifier = Modifier.testTag("chat-bot-task"))
@@ -770,7 +785,8 @@ private fun BotRuntimeCard(
     val owns = bot.loaded && bot.loadError == null && bot.isOwner && !bot.readOnly && auth.aiAllowed
     if (showModel && owns && models != null) ai.nuphos.android.ui.chat.ModelSettingsSheet(models, onDismiss = { showModel = false })
     val runtimeId = bot.runtimeId ?: store.botRow(bot.sessionId)?.runtimeId
-    val quota = if (owns) runtimeId?.let(quotas::get) else null
+    val quota = if (owns) runtimeId?.let(quotas::get)
+        ?.forModel(models?.config?.options?.firstOrNull { it.kind == "model" }?.currentValue) else null
     ai.nuphos.android.ui.chat.SummaryCard {
         androidx.compose.foundation.layout.BoxWithConstraints {
             val title = stringResource(R.string.agent_runtime)
@@ -1005,6 +1021,22 @@ private fun EmptyChat(faces: List<ai.nuphos.android.model.ChatFace>, title: Stri
     }
 }
 
+/**
+ * Forgets the message a chat was opened at once the chat is left: closed, or another opened in its place.
+ * A page opened over the chat, or the activity starting again, comes back to the same place, so neither counts.
+ */
+@Composable
+private fun LeaveJump(chat: String, lifecycle: Lifecycle) {
+    val activity = androidx.activity.compose.LocalActivity.current
+    DisposableEffect(chat, lifecycle) {
+        // Kept past this composition: a chat under another page is not composed, and can still be closed.
+        lifecycle.addObserver(androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY && activity?.isChangingConfigurations != true) ChannelPostJump.leave(chat)
+        })
+        onDispose { if (lifecycle.currentState == Lifecycle.State.RESUMED) ChannelPostJump.leave(chat) }
+    }
+}
+
 /** Newest at the bottom; the list opens there and keeps the reader's place while reading older posts. */
 @Composable
 internal fun ChannelTranscript(session: ChannelSession, items: List<ChannelItem>, viewerId: String?, onLink: (String) -> Unit, allowed: () -> Boolean = { true },
@@ -1022,8 +1054,8 @@ internal fun ChannelTranscript(session: ChannelSession, items: List<ChannelItem>
     val atLatest by remember(atEnd) { derivedStateOf { state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset <= atEnd } }
     var wasAtLatest by remember { mutableStateOf(atLatest) }
     val newest = reversed.firstOrNull()?.key
-    // Follow a new post only when the reader was already at the end.
-    LaunchedEffect(newest) { if (wasAtLatest && reversed.isNotEmpty()) state.scrollToItem(0) }
+    // Follow a new post only when the reader was already at the end, and not on the way to an older message.
+    LaunchedEffect(newest) { if (wasAtLatest && reversed.isNotEmpty() && !ChannelPostJump.isOnTheWay(session.channelId)) state.scrollToItem(0) }
     // Others' posts that land below while the reader is back in the transcript; reaching the end clears them.
     var below by remember(session) { mutableStateOf(emptySet<String>()) }
     LaunchedEffect(atLatest) { wasAtLatest = atLatest; if (atLatest) below = emptySet() }
@@ -1039,7 +1071,7 @@ internal fun ChannelTranscript(session: ChannelSession, items: List<ChannelItem>
     }
     // A tapped quote brings its post to view and flashes it, if it is loaded.
     var flashed by remember { mutableStateOf<String?>(null) }
-    val jump: (ChannelReply) -> Unit = { reply ->
+    val jumpThen: (ChannelReply, () -> Unit) -> Unit = { reply, arrived ->
         val index = reversed.indexOfFirst {
             when (it) {
                 is ChannelItem.Post -> it.post.id == reply.id
@@ -1047,19 +1079,32 @@ internal fun ChannelTranscript(session: ChannelSession, items: List<ChannelItem>
                 else -> false
             }
         }
-        if (reply.id != null && index >= 0) scope.launch {
-            // The typing slot and a Bot's questions come first in the list.
-            state.animateScrollToItem(index + 1)
+        if (reply.id == null || index < 0) arrived()
+        else scope.launch {
+            // The typing slot comes first in the list. A drag on the way ends it too.
+            try { state.animateScrollToItem(index + 1) } finally { arrived() }
             flashed = reply.id
             delay(900)
             if (flashed == reply.id) flashed = null
         }
     }
-    // Opened from a wake-up's line: once read in this launch, go to the post it named (a kept read
-    // may not have it yet). A post no longer loaded leaves the transcript at its newest post.
-    LaunchedEffect(session.needsLoad, reversed.size) {
+    val jump: (ChannelReply) -> Unit = { jumpThen(it) {} }
+    // Opened from a wake-up's line or an Inbox mention: once read in this launch, go to the post it named
+    // (a kept read may not have it yet), reading further back for an older one. A post that is gone
+    // leaves the transcript at its newest post.
+    val jumpNow by rememberUpdatedState(jumpThen)
+    LaunchedEffect(session.needsLoad, reversed.size, ChannelPostJump.pending[session.channelId]) {
         if (session.needsLoad) return@LaunchedEffect
-        ChannelPostJump.pending.remove(session.channelId)?.let { id -> jump(ChannelReply(id, "", "")) }
+        val id = ChannelPostJump.pending[session.channelId] ?: return@LaunchedEffect
+        session.loadBack(id)
+        // The rows just read are laid out first; this effect starts again if there are more of them.
+        repeat(2) { withFrameNanos { } }
+        ChannelPostJump.depart(session.channelId)
+        jumpNow(ChannelReply(id, "", "")) { ChannelPostJump.arrive(session.channelId) }
+    }
+    // Down at the newest post again, by scrolling, the jump control or a send: the chat is read.
+    LaunchedEffect(session) {
+        snapshotFlow { ChannelPostJump.hasArrived(session.channelId) && atLatest }.collect { if (it) ChannelPostJump.reachEnd(session.channelId) }
     }
     // Your own send returns the transcript to the end.
     var handledSubmission by androidx.compose.runtime.saveable.rememberSaveable(session.channelId) { mutableStateOf(session.lastSubmittedKey) }
@@ -1125,7 +1170,7 @@ internal fun ChannelTranscript(session: ChannelSession, items: List<ChannelItem>
         }
         // iOS `latestButton` (TranscriptList.swift): a filled capsule with the arrow, 16 from the side and 12 up,
         // as in a Task. It also says how many posts came in below.
-        androidx.compose.animation.AnimatedVisibility(!atLatest, Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp + composer),
+        androidx.compose.animation.AnimatedVisibility(!atLatest, Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp + composer).nuphosClearOfTopBar(),
             enter = fadeIn(jumpSpring()), exit = fadeOut(jumpSpring())) {
             val count = below.size
             val arrived = if (count > 0) pluralStringResource(R.plurals.chats_scroll_to_latest_new, count, count) else null
@@ -1196,7 +1241,7 @@ internal fun bubblesMeet(row: ChannelItem?, newer: ChannelItem?, around: AroundP
     if (!sameRun(row, newer)) return false
     val above = (row as ChannelItem.Post).post
     val below = (newer as ChannelItem.Post).post
-    return above.bubbled && below.bubbled && above.downloads.isEmpty() && above.refs.isEmpty() && around.reactions(above).isEmpty() &&
+    return above.bubbled && below.bubbled && above.downloads.isEmpty() && above.refs.isEmpty() && above.artifacts.isEmpty() && around.reactions(above).isEmpty() &&
         below.uploads.isEmpty() && !around.sendingFiles(above) && !around.sendingFiles(below) && !around.wakeLine(below)
 }
 
@@ -1285,7 +1330,7 @@ private fun PostRow(session: ChannelSession, post: ChannelPost, first: Boolean, 
                 post.text,
             )
             // A person's files show above their words, as on iOS.
-            if (post.uploads.isNotEmpty()) ChannelFiles(post.uploads, mine, session::transferGroup, allowed, downloads, refs = refs)
+            if (post.uploads.isNotEmpty()) ChannelFiles(post.uploads, mine, session::transferGroup, allowed, downloads, refs = refs, emptyIsGone = true, onLink = onLink)
             // A post on its way shows the photos and files it is uploading: up to four 84dp thumbnails, 6 apart,
             // 10 corners.
             if (post.sending) session.sendingAttachments[post.id]?.takeIf { it.isNotEmpty() }?.let { attachments ->
@@ -1357,7 +1402,8 @@ private fun PostRow(session: ChannelSession, post: ChannelPost, first: Boolean, 
                 ai.nuphos.android.ui.chat.UploadProgressBar(progress, Modifier.testTag("channel-upload-progress"))
             }
             // An agent's files show below its words, every group in one grid.
-            if (post.downloads.isNotEmpty()) ChannelFiles(post.downloads.map { TransferUpload(it, emptyList()) }, mine, session::transferGroup, allowed, downloads)
+            if (post.downloads.isNotEmpty()) ChannelFiles(post.downloads.map { TransferUpload(it, emptyList()) }, mine, session::transferGroup, allowed, downloads, emptyIsGone = true, onLink = onLink)
+            post.artifacts.forEach { ai.nuphos.android.ui.chat.ToolCardView(it, onLink) }
             // The objects it names, under its words (#6602).
             if (post.refs.isNotEmpty()) EntityTray(post.refs, session.entities) { onLink(it.ref.url) }
             // Under the bubble on its side, as on Desktop; the add button joins the chips once there are some.

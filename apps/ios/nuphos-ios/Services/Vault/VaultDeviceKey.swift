@@ -10,6 +10,8 @@ nonisolated enum VaultDeviceKey {
     struct Meta: Codable, Equatable {
         let deviceId: String
         let publicKey: Data
+        /// The public key of every other device whose fingerprint was compared on this phone, by device id.
+        var trusted: [String: String]?
     }
 
     enum Failure: LocalizedError {
@@ -35,6 +37,8 @@ nonisolated enum VaultDeviceKey {
     private static let service = "ai.nuphos.ios.vault"
 
     private static func metaKey(_ userId: String) -> String { "vault-device-\(userId)" }
+    /// Where `TeamKeyMemory` keeps what goes with this key.
+    static func teamsKey(_ userId: String) -> String { "vault-teams-\(userId)" }
 
     private static func query(_ userId: String) -> [String: Any] {
         [
@@ -59,7 +63,10 @@ nonisolated enum VaultDeviceKey {
             kSecAttrAccessControl as String: access,
         ]) { $1 } as CFDictionary, nil)
         guard add == errSecSuccess else { throw Failure(add) }
-        let meta = Meta(deviceId: deviceId, publicKey: key.publicKey.rawRepresentation)
+        try save(Meta(deviceId: deviceId, publicKey: key.publicKey.rawRepresentation), for: userId)
+    }
+
+    static func save(_ meta: Meta, for userId: String) throws {
         try Keychain.write(String(decoding: JSONEncoder().encode(meta), as: UTF8.self), for: metaKey(userId))
     }
 
@@ -79,5 +86,6 @@ nonisolated enum VaultDeviceKey {
     static func delete(for userId: String) {
         SecItemDelete(query(userId) as CFDictionary)
         Keychain.delete(metaKey(userId))
+        Keychain.delete(teamsKey(userId))
     }
 }

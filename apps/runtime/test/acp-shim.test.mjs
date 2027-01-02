@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import fs from 'node:fs'
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { lstat, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -23,6 +23,7 @@ import {
   runShim,
   turnTiming,
 } from '../image/acp-shim.mjs'
+import { assignMcpServerAliases, NUPHOS_TOOLS } from '../image/mcp-aliases.mjs'
 
 // A native ACP agent stand-in: answers every request with what it was asked and
 // the env it runs under, so the test can see exactly what reached the agent.
@@ -74,9 +75,14 @@ async function withShim(provider, run, agentScript = FAKE_AGENT, readOpenCodeRef
       const child = spawn(process.execPath, ['-e', agentScript], {
         cwd,
         env: { ...env, FAKE_STATUS_PORT: command.includes('--port') ? command.at(-1) : '' },
-        stdio: ['pipe', 'pipe', 'inherit', ...(handoff ? ['pipe'] : [])],
+        stdio: [
+          'pipe',
+          'pipe',
+          provider === 'opencode' ? 'pipe' : 'inherit',
+          ...(handoff ? ['pipe'] : []),
+        ],
       })
-      children.push({ command, child })
+      children.push({ command, child, env })
       return child
     },
     onExit: (code) => exits.push(code),
@@ -170,6 +176,146 @@ test('a session whose Nuphos tools cannot start fails to open, saying why', asyn
     FAKE_AGENT,
     undefined,
     { runtimeEnv: { OPENAB_CREDENTIALS_DIR: '/credentials' } },
+  )
+})
+
+test('an OpenCode that exits while starting fails the waiting request with why', async () => {
+  // As `opencode acp` 1.19.6 does when another process holds its database.
+  const agent = `
+    process.stderr.write('Error: Unexpected error\\n\\ndatabase is locked\\n', () => process.exit(1))
+  `
+
+  await withShim(
+    'opencode',
+    async ({ call, exits }) => {
+      const reply = await call('initialize', { protocolVersion: 1 })
+
+      assert.equal(
+        reply.error?.message,
+        'Internal error: OpenCode exited while starting: database is locked',
+      )
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      assert.deepEqual(exits, [1])
+    },
+    agent,
+  )
+})
+
+test('an OpenCode that exits while starting gives no cause an earlier start had', async () => {
+  // Only the first start names a cause.
+  const agent = `
+    const fs = require('node:fs')
+    const marker = process.env.HOME + '/started'
+    if (fs.existsSync(marker)) process.exit(1)
+    fs.writeFileSync(marker, '')
+    process.stderr.write('database is locked\\n', () => process.exit(1))
+  `
+
+  await withShim(
+    'opencode',
+    async ({ call }) => {
+      const reply = await call('initialize', { protocolVersion: 1 })
+
+      assert.equal(reply.error?.message, 'Internal error: OpenCode exited while starting')
+    },
+    agent,
+  )
+})
+
+test('an OpenCode that exits while starting shows no line it does not know', async () => {
+  const agent = `
+    process.stderr.write('Error: Unexpected error\\n\\nsomething made up\\n', () => process.exit(1))
+  `
+
+  await withShim(
+    'opencode',
+    async ({ call }) => {
+      const reply = await call('initialize', { protocolVersion: 1 })
+
+      assert.equal(reply.error?.message, 'Internal error: OpenCode exited while starting')
+    },
+    agent,
+  )
+})
+
+test('closing the input while the agent is starting writes no error', async () => {
+  const agent = `process.stdin.on('end', () => process.exit(0)).resume()`
+
+  await withShim(
+    'opencode',
+    async ({ call, input, outputs, exits }) => {
+      void call('initialize', { protocolVersion: 1 })
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      input.end()
+      for (let i = 0; i < 100 && !exits.length; i++)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+
+      assert.deepEqual(exits, [0])
+      assert.deepEqual(outputs, [])
+    },
+    agent,
+  )
+})
+
+test('a failed OpenCode session call says what OpenCode logged', async (t) => {
+  // As `opencode acp` 1.19.6 logs a write its database refused, shortened; the second line
+  // names no cause, the third one names a URL.
+  const failed = String.raw`timestamp=2026-01-01T00:00:00.000Z level=ERROR run=1 message=failed ref=err_1 error="EffectDrizzleQueryError: Failed query: insert into \"session\" (\"id\") values (?)\nparams: made-up value`
+  const logged = [
+    `timestamp=2026-01-01T00:00:00.000Z level=INFO run=1 message=opening\n${failed}${String.raw` (cause: Cause([Fail(effect/sql/SqlError: Failed to execute statement (cause: effect/sql/SqlError/ConstraintError: Failed to execute statement (cause: SQLiteError: no \"session\" today)))]))" cause="EffectDrizzleQueryError: Failed query\n    at x"`}`,
+    `${failed}" cause="EffectDrizzleQueryError"`,
+    `${failed} (cause: APIError: refused https://person:made-up-pass@x.test/v1?key=made-up-key)" cause="APIError"`,
+  ]
+  // As it answers then.
+  const agent = `
+    const logged = ${JSON.stringify(logged)}
+    require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+      const { id, method } = JSON.parse(line)
+      const reply = (body) => console.log(JSON.stringify({ jsonrpc: '2.0', id, ...body }))
+      if (method !== 'session/new') return reply({ result: {} })
+      console.error(logged.shift())
+      setTimeout(() => reply({ error: {
+        code: -32603,
+        message: 'Internal error: OpenCode service failure',
+        data: { service: 'session' },
+      } }), 200)
+    })
+  `
+  const written = []
+  const write = process.stderr.write.bind(process.stderr)
+  t.mock.method(process.stderr, 'write', (chunk, ...rest) => {
+    written.push(String(chunk))
+    return write('', ...rest)
+  })
+
+  await withShim(
+    'opencode',
+    async ({ call, home }) => {
+      await call('initialize', { protocolVersion: 1 })
+      const open = () => call('session/new', { cwd: home, mcpServers: [] })
+      const named = await open()
+      const unnamed = await open()
+      const withUrl = await open()
+      const masked = 'APIError: refused https://[redacted]@x.test/v1?key=[redacted]'
+
+      assert.equal(
+        named.error.message,
+        'Internal error: OpenCode service failure: SQLiteError: no "session" today',
+      )
+      assert.deepEqual(named.error.data, { service: 'session' })
+      assert.equal(unnamed.error.message, 'Internal error: OpenCode service failure')
+      assert.equal(withUrl.error.message, `Internal error: OpenCode service failure: ${masked}`)
+      assert.deepEqual(
+        written.filter((chunk) => /OpenCode|timestamp=|made-up/u.test(chunk)),
+        ['acp-shim: OpenCode error: SQLiteError\n', 'acp-shim: OpenCode error: APIError\n'],
+      )
+    },
+    agent,
+    undefined,
+    {
+      readOpenCodeConfig: async () => undefined,
+      log: (line) => process.stderr.write(`acp-shim: ${line}\n`),
+    },
   )
 })
 
@@ -368,8 +514,8 @@ test('OpenCode asks before the tools of the MCP servers a session opens with', a
 })
 
 // Records what reached the agent, and in which process.
-const recordingAgent = (log) =>
-  FAKE_AGENT.replace(
+const recordingAgent = (log, agent = FAKE_AGENT) =>
+  agent.replace(
     'if (m.id === undefined) return',
     `require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify([process.pid, m.method]) + String.fromCharCode(10))
   if (m.id === undefined) return`,
@@ -677,6 +823,43 @@ test("custom runs the owner's program with its arguments, and the instructions l
   )
 })
 
+test("custom gives the owner's variables to the program alone, over its own", async () => {
+  const own = {
+    MY_KEY: 'k',
+    HOME: '/srv/agent',
+    NODE_OPTIONS: '--max-old-space-size=64',
+    GATEWAY_LISTEN: '0.0.0.0:1',
+    // Names the shim starts the program by: they are the program's to see, never its own.
+    NUPHOS_AGENT_EXECUTABLE: '/opt/other',
+    NUPHOS_AGENT_ARGS: '["--other"]',
+  }
+  const runtimeEnv = {
+    NUPHOS_AGENT_EXECUTABLE: '/opt/my-agent/bin/agent',
+    NUPHOS_AGENT_ARGS: '["--acp"]',
+    NUPHOS_AGENT_ENV: JSON.stringify(own),
+  }
+
+  await withShim(
+    'custom',
+    async ({ call, children }) => {
+      await call('initialize', { protocolVersion: 1 })
+      await call('session/new', session('Be Nuphos.'))
+      assert.equal(children.length, 2)
+      for (const { command, env } of children) {
+        assert.deepEqual(command, ['/opt/my-agent/bin/agent', '--acp'])
+        assert.deepEqual({ ...env, ...own }, env)
+        assert.equal('NUPHOS_AGENT_ENV' in env, false)
+      }
+    },
+    undefined,
+    undefined,
+    { runtimeEnv },
+  )
+  // Nothing of it reached this process, which runs under the runtime's own.
+  assert.equal(runtimeEnv.NODE_OPTIONS, undefined)
+  assert.equal(runtimeEnv.GATEWAY_LISTEN, undefined)
+})
+
 test('custom ignores arguments that are not a JSON array of strings', async () => {
   await withShim(
     'custom',
@@ -879,8 +1062,8 @@ test('a link the OS refuses never fails the turn, and Windows gets a junction', 
       ])
 
       assert.match(reply.result?.seen?.env.HOME ?? '', /\.nuphos\/session-homes\/[0-9a-f]{64}$/)
-      // OpenCode's two links and Gradle's caches.
-      assert.equal(links.length, 3)
+      // OpenCode's two links, Gradle's caches and pnpm's nine metadata directories.
+      assert.equal(links.length, 12)
       // Node makes a junction from this on Windows and ignores it elsewhere.
       for (const args of links) assert.equal(args[2], 'junction')
     })
@@ -990,6 +1173,21 @@ rl.on('line', (line) => {
 })
 `
 
+// Opens with whatever MCP servers it is given, and answers a prompt with it.
+const ECHOING_MCP_AGENT = `
+const rl = require('node:readline').createInterface({ input: process.stdin })
+const opens = []
+rl.on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  if (m.method === 'session/new') opens.push(m.params.mcpServers.map((s) => s.name))
+  const result = m.method === 'initialize' ? { protocolVersion: 1, agentCapabilities: {} }
+    : m.method === 'session/new' ? { sessionId: 's1', opens }
+    : { stopReason: 'end_turn', prompt: m.params.prompt }
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n')
+})
+`
+
 const createHashHex = (text) => createHash('sha256').update(text).digest('hex').slice(0, 8)
 
 const mcpServer = (name) => ({
@@ -1032,6 +1230,191 @@ test('dsh opens the session once more without the MCP server that failed, and na
     FAILING_MCP_AGENT,
   )
 })
+
+test('OpenCode 2.x finds the session’s MCP servers in a file while it opens the session', async (t) => {
+  const silent = createServer(() => {})
+  await new Promise((resolve) => silent.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    silent.closeAllConnections()
+    silent.close()
+  })
+  const at = (name, url) => ({
+    type: 'http',
+    name,
+    url,
+    headers: [{ name: 'Authorization', value: 'Bearer token' }],
+  })
+  const connector = 'http://127.0.0.1:1/mcp-servers/1'
+  const check = async ({ call }) => {
+    await call('initialize', { protocolVersion: 1 })
+    for (const method of ['session/load', 'session/load']) {
+      const { content, file, mode, servers } = (
+        await call(method, {
+          ...session('Be Nuphos.'),
+          sessionId: 's1',
+          mcpServers: [
+            at('notes', 'http://127.0.0.1:1/mcp'),
+            at('connector', connector),
+            // Without a bearer token it stays HTTP, so it is probed.
+            { ...at('silent', `http://127.0.0.1:${silent.address().port}/mcp`), headers: [] },
+          ],
+        })
+      ).result
+      assert.deepEqual(Object.keys(servers ?? {}), ['notes', 'connector'])
+      assert.equal(servers.notes.type, 'local')
+      assert.equal(servers.notes.command.at(-1), 'http://127.0.0.1:1/mcp')
+      assert.equal(servers.notes.environment.OPENAB_CREDENTIALS_DIR, '/credentials')
+      assert.equal(servers.connector.url, connector)
+      assert.doesNotMatch(content, /Bearer/)
+      if (process.platform !== 'win32') assert.equal(mode, 0o600)
+      await assert.rejects(stat(file), { code: 'ENOENT' })
+    }
+  }
+  const agent = `
+    const { readFileSync, statSync } = require('node:fs')
+    require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+      const { id, method } = JSON.parse(line)
+      if (id === undefined) return
+      const result = { protocolVersion: 1, agentCapabilities: {} }
+      if (method === 'session/load') {
+        result.content = process.env.OPENCODE_CONFIG_CONTENT
+        result.file = JSON.parse(result.content).plugin[0][1].servers
+        try {
+          result.mode = statSync(result.file).mode & 0o777
+          result.servers = JSON.parse(readFileSync(result.file, 'utf8'))
+        } catch {}
+      }
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n')
+    })
+  `
+  await withShim('opencode', check, agent, undefined, {
+    runtimeEnv: { OPENAB_CREDENTIALS_DIR: '/credentials' },
+    readOpenCodeConfig: async () => ({ asksByPlugin: true }),
+    mcpSilentMs: 300,
+  })
+})
+
+test('the file with the MCP servers goes when OpenCode 2.x never finishes opening the session', async (t) => {
+  const shim = `
+    import { spawn } from 'node:child_process'
+    import { runShim } from ${JSON.stringify(new URL('../image/acp-shim.mjs', import.meta.url).href)}
+    const agent = \`
+      const { existsSync, writeFileSync } = require('node:fs')
+      require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method } = JSON.parse(line)
+        if (method === 'session/new') {
+          const file = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).plugin[0][1].servers
+          writeFileSync(process.env.SEEN, String(existsSync(file)))
+          if (process.env.CUT === 'agent') process.exit(3)
+        } else if (id !== undefined) {
+          const result = { protocolVersion: 1, agentCapabilities: {} }
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\\\n')
+        }
+      }).on('close', () => process.exit(0))\`
+    runShim({
+      provider: 'opencode',
+      input: process.stdin,
+      output: process.stdout,
+      runtimeEnv: { HOME: process.env.HOME, PATH: process.env.PATH },
+      spawnAgent: (command, env, handoff, cwd) =>
+        spawn(process.execPath, ['-e', agent], {
+          cwd,
+          env: { ...env, SEEN: process.env.SEEN, CUT: process.env.CUT },
+          stdio: ['pipe', 'pipe', 'pipe', ...(handoff ? ['pipe'] : [])],
+        }),
+      readOpenCodeConfig: async () => ({ asksByPlugin: true }),
+      log: () => {},
+    })
+  `
+  for (const cut of ['agent', 'client']) {
+    const dir = await mkdtemp(join(tmpdir(), 'nuphos-open-cut-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const temp = join(dir, 'tmp')
+    fs.mkdirSync(temp)
+    const seen = join(dir, 'seen')
+    const child = spawn(process.execPath, ['--input-type=module', '-e', shim], {
+      env: { ...process.env, HOME: dir, TMPDIR: temp, TEMP: temp, TMP: temp, SEEN: seen, CUT: cut },
+      stdio: ['pipe', 'ignore', 'inherit'],
+    })
+    t.after(() => child.kill())
+    const ended = new Promise((resolve) => child.once('exit', resolve))
+    const send = (id, method, params) =>
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+    const notes = { type: 'http', name: 'notes', url: 'http://127.0.0.1:1/mcp', headers: [] }
+    send(1, 'initialize', { protocolVersion: 1 })
+    send(2, 'session/new', { ...session('Be Nuphos.'), cwd: dir, mcpServers: [notes] })
+    for (let i = 0; i < 500 && !fs.existsSync(seen); i++)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    if (cut === 'client') child.stdin.end()
+    await ended
+    assert.equal(await readFile(seen, 'utf8'), 'true', cut)
+    assert.deepEqual(
+      fs.readdirSync(temp).filter((name) => name.startsWith('nuphos-mcp-')),
+      [],
+      cut,
+    )
+  }
+})
+
+// A proxy moves the probe to node:http; a server on this computer is still reached directly.
+for (const proxy of [undefined, 'http://127.0.0.1:9'])
+  test(`OpenCode opens a session without an MCP server that never answers, and names it (${proxy ? 'proxy' : 'no proxy'})`, async (t) => {
+    const inherited = process.env.HTTP_PROXY
+    if (proxy) process.env.HTTP_PROXY = proxy
+    t.after(() => {
+      if (inherited === undefined) delete process.env.HTTP_PROXY
+      else process.env.HTTP_PROXY = inherited
+    })
+    const authorizations = new Set()
+    const backend = createServer((request, response) => {
+      authorizations.add(request.headers.authorization)
+      if (request.url === '/silent') return
+      if (request.url === '/expired') return response.writeHead(401).end('{}')
+      if (request.url === '/moved') return response.writeHead(307, { location: '/silent' }).end()
+      // A Streamable HTTP server may answer on an event stream it keeps open.
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write('event: message\ndata: {}\n\n')
+    })
+    await new Promise((resolve) => backend.listen(0, '127.0.0.1', resolve))
+    t.after(() => {
+      backend.closeAllConnections()
+      backend.close()
+    })
+    const at = (name, path) => ({
+      type: 'http',
+      name,
+      url: `http://127.0.0.1:${backend.address().port}/${path}`,
+      headers: [{ name: 'Authorization', value: 'Bearer token' }],
+    })
+    await withShim(
+      'opencode',
+      async ({ call }) => {
+        await call('initialize', { protocolVersion: 1 })
+        // An error or a redirect is an answer, and so is a refused connection: none of them is a
+        // server that stays silent.
+        const reply = await call('session/new', {
+          ...session('Be Nuphos.'),
+          mcpServers: [
+            at('Magnolia', 'silent'),
+            at('Linear', 'ok'),
+            at('Expired', 'expired'),
+            at('Moved', 'moved'),
+            { type: 'http', name: 'Refused', url: 'http://127.0.0.1:9/mcp', headers: [] },
+          ],
+        })
+        assert.deepEqual(reply.result.opens, [['Linear', 'Expired', 'Moved', 'Refused']])
+        assert.deepEqual([...authorizations], ['Bearer token'])
+        const first = await call('session/prompt', {
+          sessionId: reply.result.sessionId,
+          prompt: [{ type: 'text', text: 'hi' }],
+        })
+        assert.match(first.result.prompt[0].text, /- Magnolia was not added: it did not answer /u)
+      },
+      ECHOING_MCP_AGENT,
+      undefined,
+      { mcpSilentMs: 500 },
+    )
+  })
 
 test('dsh resumes a session without a failed MCP server whose name it rewrote', async () => {
   await withShim(
@@ -1457,7 +1840,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
   if (m.method === 'session/prompt') {
     update('user_message_chunk', text)
     update('agent_message_chunk', text)
-    update('turn_completed', { prompt_id: 'p1' })
+    update('turn_completed', { prompt_id: m.params._meta?.promptId })
     // As Grok does: the wakeup starts before the prompt's answer is written.
     update('user_message_chunk', text)
     update('agent_message_chunk', { content: { type: 'text', text: 'hi' } })
@@ -1488,6 +1871,106 @@ test('a turn grok starts on its own ends with the marker the backend reads', asy
       assert.deepEqual(order, ['active', 'idle', 'answer', 'active', 'hi', 'idle'])
     },
     GROK_TURNS,
+  )
+})
+
+// Grok queues a prompt behind a turn it started itself (a background task
+// finishing), so that turn's `turn_completed` arrives while the prompt waits.
+const GROK_QUEUED_PROMPT = `
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+const update = (sessionUpdate, extra = {}) =>
+  send({ jsonrpc: '2.0', method: sessionUpdate === 'turn_completed' ? '_x.ai/session/update' : 'session/update',
+    params: { sessionId: 's1', update: { sessionUpdate, ...extra } } })
+let prompt
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.method === 'session/prompt') {
+    prompt = m
+    update('turn_completed', { prompt_id: 'task-completed-1' })
+    send({ jsonrpc: '2.0', id: 'ask', method: 'session/request_permission', params: {
+      sessionId: 's1', toolCall: { toolCallId: 't1' }, options: [] } })
+  } else if (m.id === 'ask') {
+    update('turn_completed', { prompt_id: prompt.params._meta?.promptId })
+    send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } })
+  } else if (m.id !== undefined) {
+    send({ jsonrpc: '2.0', id: m.id, result: m.method === 'session/new' ? { sessionId: 's1', configOptions: [] } : {} })
+  }
+})
+`
+
+test('another grok turn ending does not hold back the prompt that is waiting', async () => {
+  await withShim(
+    'grok',
+    async ({ call, input, outputs }) => {
+      await call('initialize', { protocolVersion: 1 })
+      await call('session/new', session(''))
+      const answer = call('session/prompt', {
+        sessionId: 's1',
+        prompt: [{ type: 'text', text: 'hi' }],
+      })
+      await new Promise((resolve) => setTimeout(resolve, 500))
+
+      const ask = outputs.find((m) => m.method === 'session/request_permission')
+      assert.ok(ask, 'the permission request never reached the client')
+      input.write(
+        `${JSON.stringify({ jsonrpc: '2.0', id: ask.id, result: { outcome: { outcome: 'cancelled' } } })}\n`,
+      )
+      assert.equal((await answer).result.stopReason, 'end_turn')
+    },
+    GROK_QUEUED_PROMPT,
+  )
+})
+
+// Prompt A, then B at once, then C: B is answered while A's hold is still open.
+const GROK_THREE_PROMPTS = `
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+const update = (sessionUpdate, extra = {}) =>
+  send({ jsonrpc: '2.0', method: sessionUpdate === 'turn_completed' ? '_x.ai/session/update' : 'session/update',
+    params: { sessionId: 's1', update: { sessionUpdate, ...extra } } })
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.method === 'session/prompt') {
+    const text = m.params.prompt.at(-1).text
+    if (text === 'C')
+      return setTimeout(() => send({ jsonrpc: '2.0', id: 'ask', method: 'session/request_permission', params: {
+        sessionId: 's1', toolCall: { toolCallId: 't1' }, options: [] } }), 300)
+    update('agent_message_chunk', { content: { type: 'text', text } })
+    // B takes long enough for its answer to settle well after A's.
+    setTimeout(() => {
+      update('turn_completed', { prompt_id: m.params._meta?.promptId })
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+    }, text === 'B' ? 200 : 0)
+  } else if (m.id !== undefined) {
+    send({ jsonrpc: '2.0', id: m.id, result: m.method === 'session/new' ? { sessionId: 's1', configOptions: [] } : {} })
+  }
+})
+`
+
+test('a hold left by one grok prompt does not catch the ones after it', async () => {
+  await withShim(
+    'grok',
+    async ({ call, outputs }) => {
+      await call('initialize', { protocolVersion: 1 })
+      await call('session/new', session(''))
+      const prompt = (text) =>
+        call('session/prompt', { sessionId: 's1', prompt: [{ type: 'text', text }] })
+      await prompt('A')
+      const second = await prompt('B')
+      const at = outputs.indexOf(second)
+      assert.ok(
+        outputs.slice(0, at).some((m) => m.params?.update?.content?.text === 'B'),
+        "B's text arrived after its answer",
+      )
+      prompt('C')
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      assert.ok(
+        outputs.some((m) => m.method === 'session/request_permission'),
+        'the permission request never reached the client',
+      )
+    },
+    GROK_THREE_PROMPTS,
+    undefined,
+    { settleMs: 400 },
   )
 })
 
@@ -1525,6 +2008,63 @@ test('antigravity takes one prompt at a time per session', async () => {
       )
     },
     SLOW_AGENT,
+  )
+})
+
+// Writes the transcript `agy` keeps, then never answers the prompt until it is cancelled.
+const EMPTY_REPLIES_AGENT = `
+const fs = require('node:fs')
+const { join } = require('node:path')
+const logs = join(process.env.NUPHOS_AGENT_HOME, '.gemini', 'antigravity-cli', 'brain', 's1', '.system_generated', 'logs')
+const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n')
+let open
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.method === 'session/cancel') return reply(open, { stopReason: 'cancelled' })
+  if (m.method !== 'session/prompt') return reply(m.id, { sessionId: 's1', configOptions: [] })
+  open = m.id
+  fs.mkdirSync(logs, { recursive: true })
+  const steps = JSON.parse(m.params.prompt.at(-1).text)
+  fs.appendFileSync(join(logs, 'transcript.jsonl'), steps.map((step) => JSON.stringify(step) + '\\n').join(''))
+  if (steps.at(-1).content) reply(m.id, { stopReason: 'end_turn' })
+  else setTimeout(() => reply(m.id, { stopReason: 'end_turn' }), 600)
+})
+`
+
+test('antigravity ends a turn whose model only sends empty replies', async () => {
+  await withShim(
+    'antigravity',
+    async ({ call }) => {
+      await call('initialize', { protocolVersion: 1 })
+      await call('session/new', session(''))
+      const prompt = (...steps) =>
+        call('session/prompt', {
+          sessionId: 's1',
+          prompt: [
+            { type: 'text', text: JSON.stringify([{ type: 'USER_INPUT' }, ...steps.flat()]) },
+          ],
+        })
+      const empty = (count) =>
+        Array.from({ length: count }, () => [
+          { type: 'PLANNER_RESPONSE', thinking: 'Considering the request.' },
+          {
+            type: 'ERROR_MESSAGE',
+            error:
+              'model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again',
+          },
+        ]).flat()
+
+      assert.deepEqual((await prompt(empty(5))).error, {
+        code: -32603,
+        message:
+          'Internal error: The model sent 5 empty replies in a row. Try again, or switch to another model.',
+      })
+      // The last turn's empty replies, fewer of them, and ones it got past do not end a turn.
+      const calls = { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command' }] }
+      for (const steps of [[], empty(4), [...empty(5), calls], [...empty(4), calls, ...empty(4)]])
+        assert.equal((await prompt(steps)).result?.stopReason, 'end_turn')
+    },
+    EMPTY_REPLIES_AGENT,
   )
 })
 
@@ -2260,7 +2800,8 @@ test('a reopened session takes the stored settings; a value not offered, not tak
         })
 
       assert.equal((await load('b')).result.configOptions[0].currentValue, 'b')
-      assert.equal((await load('retired')).result.configOptions[0].currentValue, 'a')
+      // A model no longer offered stays the choice: the shim refuses prompts until another one.
+      assert.equal((await load('retired')).result.configOptions[0].currentValue, 'retired')
       assert.equal((await load('c')).result.configOptions[0].currentValue, 'a')
       assert.equal((await load('d')).result.configOptions[0].currentValue, 'a')
     },
@@ -2487,6 +3028,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     return void setTimeout(() => say({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }), 5)
   }
   add('assistant', text.includes('use a tool') ? [{ type: 'tool' }] : [{ type: 'step-start' }])
+  const status = Number(/fail (\\d+)/.exec(text)?.[1])
+  if (status) {
+    history.at(-1).info.error = { name: 'APIError', data: { statusCode: status } }
+    // Not in the millisecond the next prompt is sent in.
+    return void setTimeout(() => say({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'Internal error: refused', data: { errorName: 'APIError' } } }), 5)
+  }
   open = m.id
 })
 `
@@ -2497,8 +3044,11 @@ const refusedThenRead = async (prompts) => {
     async ({ call }) => {
       await call('initialize', { protocolVersion: 1 })
       await call('session/new', session('Be Nuphos.'))
-      const say = (text) =>
-        call('session/prompt', { sessionId: 'ses_1', prompt: [{ type: 'text', text }] })
+      const say = (blocks) =>
+        call('session/prompt', {
+          sessionId: 'ses_1',
+          prompt: [blocks].flat().map((text) => ({ type: 'text', text })),
+        })
       for (const text of prompts) {
         const reply = await say(text)
         if (/answer|compact/u.test(text)) assert.equal(reply.result.stopReason, 'end_turn')
@@ -2532,6 +3082,42 @@ test('a refused opencode turn that ran a tool keeps its history', async () => {
 
   assert.equal(sent.length, 2)
   assert.match(sent[0], /use a tool$/u)
+})
+
+test('a prompt sent again after a 402 or 429 leaves one copy in OpenCode’s history', async () => {
+  for (const prompt of ['fail 402', 'fail 429']) {
+    const sent = await refusedThenRead([prompt, prompt, prompt])
+
+    assert.equal(sent.length, 2, 'the last try and the prompt that was not refused')
+    assert.match(
+      sent[0],
+      new RegExp(`Be Nuphos\\.[\\s\\S]*${prompt}$`, 'u'),
+      'it has the instructions',
+    )
+  }
+})
+
+test('a refused prompt stays in OpenCode’s history when a different one follows', async () => {
+  for (const prompt of ['fail 402', 'fail 429']) {
+    const sent = await refusedThenRead([prompt, 'answer'])
+
+    assert.equal(sent.length, 3)
+    assert.match(sent[0], new RegExp(`${prompt}$`, 'u'))
+  }
+})
+
+test('a refused prompt stays when the next try lacks what led it', async () => {
+  const again = 'fail 402'
+  const sent = await refusedThenRead([['HISTORY', again], again, again])
+
+  assert.equal(sent.length, 3, 'the one with the history, the last try and the answered one')
+  assert.match(sent[0], /HISTORY fail 402$/u)
+})
+
+test('a prompt sent again after another failure stays in OpenCode’s history', async () => {
+  const sent = await refusedThenRead(['fail 400', 'fail 400'])
+
+  assert.equal(sent.length, 3)
 })
 
 test('an opencode turn that answers is left alone', async () => {
@@ -2740,6 +3326,8 @@ rl.on('line', async (line) => {
 
 test('an OpenCode turn reports its model, retries and where its time went, before its first update and its answer', async () => {
   const watchers = []
+  const logged = []
+  const message = 'Rate limited for key sk-made-up-1234'
   await withShim(
     'opencode',
     async ({ call, outputs }) => {
@@ -2760,7 +3348,7 @@ test('an OpenCode turn reports its model, retries and where its time went, befor
         type: 'session.status',
         properties: {
           sessionID: 's1',
-          status: { type: 'retry', attempt, message: 'Rate limited', next: 0 },
+          status: { type: 'retry', attempt, message, next: 0 },
         },
       })
       onEvent({ type: 'server.connected', properties: {} })
@@ -2804,7 +3392,10 @@ test('an OpenCode turn reports its model, retries and where its time went, befor
       assert.equal(first.model, 'provider/model-b')
       assert.equal(first.firstEventKind, 'agent_thought_chunk')
       assert.equal(first.retries, 3)
-      assert.equal(first.retryMessage, 'Rate limited')
+      assert.equal(first.retryMessage, message)
+      const retries = logged.filter((line) => line.startsWith('model request retry: '))
+      assert.equal(retries.length, 3)
+      assert.deepEqual(JSON.parse(retries[0].slice(retries[0].indexOf('{'))).retry, { attempt: 1 })
       assert.ok(first.promptToFirstEventMs >= 100)
       assert.equal(first.promptToFirstToolCallMs, undefined)
       assert.equal(end.model, 'provider/model-b')
@@ -2819,8 +3410,65 @@ test('an OpenCode turn reports its model, retries and where its time went, befor
     TIMED_AGENT,
     undefined,
     {
+      log: (line) => logged.push(line),
       watchOpenCodeEvents: (endpoint, directory, onEvent) => {
         watchers.push({ endpoint, directory, onEvent })
+        return () => {}
+      },
+    },
+  )
+})
+
+test('a long OpenCode error reaches the turn timing whole, and no message reaches the log', async () => {
+  const failed = 'Provider said no. '.repeat(40).trim()
+  // A made-up token.
+  const retried = `${'Rate limited. '.repeat(40)}key ghp_${'Zq'.repeat(18)}`
+  const reported = 'Bad gateway. '.repeat(40).trim()
+  const agent = TIMED_AGENT.replace(
+    "result: { stopReason: 'end_turn' }",
+    `error: { code: -32000, message: '${failed}' }`,
+  )
+  const watchers = []
+  const lines = []
+  await withShim(
+    'opencode',
+    async ({ call, outputs }) => {
+      const prompt = () =>
+        call('session/prompt', { sessionId: 's1', prompt: [{ type: 'text', text: 'hi' }] })
+      const ends = () =>
+        outputs
+          .map((message) => message.params?.update?._meta?.['ai.nuphos/turnTiming'])
+          .filter((timing) => timing?.phase === 'end')
+      await call('initialize', { protocolVersion: 1 })
+      await call('session/new', session(''))
+      const first = prompt()
+      while (!watchers.length) await new Promise((resolve) => setTimeout(resolve, 5))
+      const event = (type, properties) =>
+        watchers[0]({ type, properties: { sessionID: 's1', ...properties } })
+      event('session.status', { status: { type: 'retry', attempt: 1, message: retried } })
+      event('session.error', { error: { name: 'APIError', data: { message: reported } } })
+      await first
+      await prompt()
+
+      assert.equal(ends()[0].retryMessage, retried)
+      assert.equal(ends()[0].error.message, reported)
+      assert.equal(ends()[1].error.message, failed)
+      const logged = lines.filter((line) => line.startsWith('model request'))
+      assert.equal(logged.length, 2)
+      assert.deepEqual(
+        logged.map((line) => JSON.parse(line.slice(line.indexOf('{')))),
+        [
+          { session: 's1', model: 'provider/model-a', retry: { attempt: 1 } },
+          { session: 's1', model: 'provider/model-a', error: { name: 'APIError' } },
+        ],
+      )
+    },
+    agent,
+    undefined,
+    {
+      log: (line) => lines.push(line),
+      watchOpenCodeEvents: (endpoint, directory, onEvent) => {
+        watchers.push(onEvent)
         return () => {}
       },
     },
@@ -2918,6 +3566,76 @@ test('an OpenCode subagent’s permission request is asked under the session tha
       )
     },
     TIMED_AGENT,
+    undefined,
+    { watchOpenCodeEvents: watch },
+  ).finally(() => server?.close())
+})
+
+test('an OpenCode subagent’s output is reported as progress of the call that waits for it', async () => {
+  const agent = `
+const say = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.method === 'session/new') return say({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's1' } })
+  if (m.method !== 'session/prompt') return say({ jsonrpc: '2.0', id: m.id, result: {} })
+  const update = { sessionUpdate: 'tool_call', toolCallId: 'task-1', title: 'task', kind: 'other', status: 'pending' }
+  say({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update } })
+})
+`
+  const parents = { child: 's1', grandchild: 'child' }
+  let server
+  let watch
+  const listening = new Promise((resolve) => {
+    watch = (endpoint, directory, onEvent) => {
+      server = createServer((request, response) => {
+        const id = decodeURIComponent(request.url.split('?')[0].split('/')[2] ?? '')
+        response.end(JSON.stringify({ id, parentID: parents[id] }))
+      }).listen(endpoint.port, '127.0.0.1', () => resolve(onEvent))
+      return () => {}
+    }
+  })
+  await withShim(
+    'opencode',
+    async ({ call, input, outputs }) => {
+      await call('initialize', { protocolVersion: 1 })
+      await call('session/new', session(''))
+      const prompt = { sessionId: 's1', prompt: [{ type: 'text', text: 'hi' }] }
+      input.write(
+        `${JSON.stringify({ jsonrpc: '2.0', id: 'turn', method: 'session/prompt', params: prompt })}\n`,
+      )
+      const onEvent = await listening
+      const until = async (done) => {
+        for (let i = 0; i < 200 && !done(); i++)
+          await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      const reported = () =>
+        outputs.filter((m) => m.params?.update?.sessionUpdate === 'tool_call_update')
+      await until(() => outputs.some((m) => m.params?.update?.toolCallId === 'task-1'))
+
+      // The session's own output is already on ACP, and another session's is not its progress.
+      onEvent({ type: 'message.part.delta', properties: { sessionID: 's1' } })
+      onEvent({ type: 'message.part.delta', properties: { sessionID: 'unrelated' } })
+      onEvent({ type: 'message.part.delta', properties: { sessionID: 'grandchild' } })
+      await until(() => reported().length)
+      // Its further output is not reported again straight away.
+      onEvent({ type: 'message.part.updated', properties: { part: { sessionID: 'grandchild' } } })
+      await new Promise((resolve) => setTimeout(resolve, 100))
+
+      assert.deepEqual(
+        reported().map(({ params }) => params),
+        [
+          {
+            sessionId: 's1',
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'task-1',
+              status: 'in_progress',
+            },
+          },
+        ],
+      )
+    },
+    agent,
     undefined,
     { watchOpenCodeEvents: watch },
   ).finally(() => server?.close())
@@ -3136,17 +3854,16 @@ rl.on('line', line => {
   )
 })
 
-test('minimax runs `mcode acp` with its .minimax directory shared from the runtime home', async () => {
+test('minimax runs `mcode acp` on the runtime home’s data directory, not a link to it', async () => {
   await withShim('minimax', async ({ call, children, home }) => {
     await call('initialize', { protocolVersion: 1 })
     const { seen } = (await call('session/new', session('Be Nuphos.'))).result
 
     assert.deepEqual(children[1].command, ['mcode', 'acp'])
     assert.match(seen.env.HOME, /\.nuphos\/session-homes\/[0-9a-f]{64}$/)
-    assert.equal(
-      await realpath(join(seen.env.HOME, '.minimax')),
-      await realpath(join(home, '.minimax')),
-    )
+    // mcode files its login under this path, so it must be the one the sign-in used.
+    assert.equal(children[1].env.MINIMAX_DATA_DIR, join(home, '.minimax'))
+    assert.equal(await lstat(join(seen.env.HOME, '.minimax')).catch(() => null), null)
     // No system prompt over ACP: the instructions lead the first prompt.
     assert.equal(seen.params._meta?.rules, undefined)
     const prompt = (
@@ -3457,22 +4174,39 @@ test('omp asks for approvals and runs in its own agent directory, shared from th
 })
 
 test('omp’s channel calls reach the backend under the tool’s name, and no other call does', () => {
-  const { mcpServers, offers } = PROVIDERS.omp
-  const [{ name: own }] = mcpServers({}, [{ name: 'nuphos-tools' }])
+  const { mcpAliases, offers } = PROVIDERS.omp
+  const {
+    renamed: [{ name: own }],
+    aliases,
+  } = assignMcpServerAliases([{ name: 'nuphos-tools' }], mcpAliases.matcher, mcpAliases.recordAll)
+  const session = { id: 's1', aliases }
   const prefix = `mcp__${own.replaceAll('-', '_')}_`
   const announced = (name) =>
-    offers({
-      method: 'session/update',
-      params: { update: { sessionUpdate: 'tool_call', toolCallId: 'a', name, title: name } },
-    })[0].params.update.name
+    offers(
+      {
+        method: 'session/update',
+        params: { update: { sessionUpdate: 'tool_call', toolCallId: 'a', name, title: name } },
+      },
+      undefined,
+      session,
+    )[0].params.update.name
   const asked = (title, toolCallId = 'omp-side:b') =>
-    offers({
-      method: 'session/request_permission',
-      params: { toolCall: { toolCallId, title } },
-    })[0].params.toolCall.title
+    offers(
+      {
+        method: 'session/request_permission',
+        params: { toolCall: { toolCallId, title } },
+      },
+      undefined,
+      session,
+    )[0].params.toolCall.title
 
   assert.match(own, /^nuphos-tools-[0-9a-f]{8}$/)
-  for (const tool of ['channel_read', 'channel_post', 'message_react']) {
+  for (const tool of [
+    'channel_read',
+    'channel_post',
+    'channel_set_instructions',
+    'message_react',
+  ]) {
     assert.equal(announced(`${prefix}${tool}`), `mcp__nuphos-tools__${tool}`)
     assert.equal(asked(`${own}/${tool}`), `mcp__nuphos-tools__${tool}`)
   }
@@ -3483,6 +4217,63 @@ test('omp’s channel calls reach the backend under the tool’s name, and no ot
   assert.equal(asked(`${own}/channel_post`, 'call_c'), `${own}/channel_post`)
   // Asked about by its id alone: the announcement above already named it.
   assert.equal(asked(undefined), undefined)
+})
+
+test('omp’s channel calls are scoped to the session that opened them', () => {
+  const { mcpAliases, offers } = PROVIDERS.omp
+  const open = (id, name) => {
+    const { renamed, aliases } = assignMcpServerAliases(
+      [{ name }],
+      mcpAliases.matcher,
+      mcpAliases.recordAll,
+    )
+    return { session: { id, aliases }, name: renamed[0].name }
+  }
+  const { session: firstSession, name: first } = open('s1', 'nuphos-tools')
+  const { session: secondSession, name: second } = open('s2', 'nuphos-tools')
+  const announced = (session, own) =>
+    offers(
+      {
+        method: 'session/update',
+        params: {
+          sessionId: session.id,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'a',
+            name: `mcp__${own.replaceAll('-', '_')}_channel_post`,
+            title: own,
+          },
+        },
+      },
+      undefined,
+      session,
+    )[0].params.update.name
+  const asked = (session, own) =>
+    offers(
+      {
+        method: 'session/request_permission',
+        params: {
+          sessionId: session.id,
+          toolCall: { toolCallId: 'omp-side:b', title: `${own}/channel_post` },
+        },
+      },
+      undefined,
+      session,
+    )[0].params.toolCall.title
+
+  assert.match(first, /^nuphos-tools-[0-9a-f]{8}$/)
+  assert.notEqual(first, second)
+  // Asked after the second session opened, the first session's alias still rewrites.
+  assert.equal(announced(firstSession, first), 'mcp__nuphos-tools__channel_post')
+  assert.equal(asked(firstSession, first), 'mcp__nuphos-tools__channel_post')
+  assert.equal(announced(secondSession, second), 'mcp__nuphos-tools__channel_post')
+  assert.equal(asked(secondSession, second), 'mcp__nuphos-tools__channel_post')
+  // The other session's alias, and a spoofed plain name, pass through in this session.
+  assert.equal(announced(firstSession, second), `mcp__${second.replaceAll('-', '_')}_channel_post`)
+  assert.equal(asked(firstSession, second), `${second}/channel_post`)
+  assert.equal(asked(firstSession, 'nuphos-tools'), 'nuphos-tools/channel_post')
+  assert.equal(announced(firstSession, 'nuphos-tools'), 'mcp__nuphos_tools_channel_post')
+  assert.equal(NUPHOS_TOOLS.test('nuphos-credentials'), false)
 })
 
 test('uses host HOME for session homes while pinning provider config to NUPHOS_AGENT_HOME', async () => {
@@ -3503,11 +4294,318 @@ test('uses host HOME for session homes while pinning provider config to NUPHOS_A
     assert.ok(session.HOME.startsWith(join(hostHome, '.nuphos', 'session-homes')))
     const minimax = agentEnv('minimax', ctx, runtimeEnv)
 
-    assert.equal(
-      await realpath(join(minimax.HOME, '.minimax')),
-      await realpath(join(providerHome, '.minimax')),
-    )
+    assert.equal(minimax.MINIMAX_DATA_DIR, join(providerHome, '.minimax'))
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+// Hermes 0.23.1 streams why a turn failed as reply text, after any partial answer, then fails it with
+// no reason. The prompt stands for that last chunk.
+const FAILING_HERMES = `
+const rl = require('node:readline').createInterface({ input: process.stdin })
+const write = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n')
+const say = (text) => write({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
+rl.on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  if (m.method !== 'session/prompt')
+    return write({ id: m.id, result: m.method === 'session/new' ? { sessionId: 's1' } : {} })
+  say('Half an answer.')
+  say(m.params.prompt.at(-1).text)
+  write({ id: m.id, error: { code: -32603, message: 'Internal error', data: { details: 'admitted_turn_failed' } } })
+})
+`
+
+test('a failed Hermes turn names the provider status, without quoting the reply', async () => {
+  await withShim(
+    'hermes',
+    async ({ call, outputs }) => {
+      await call('initialize', { protocolVersion: 1 })
+      await call('session/new', session(''))
+      for (const [said, at] of [
+        [
+          '\n\nThe request timed out.\n\nProvider said: HTTP 429: cancelled\n\nResend it.',
+          ' (HTTP 429)',
+        ],
+        ['Something went wrong.', ''],
+      ]) {
+        const answer = await call('session/prompt', {
+          sessionId: 's1',
+          prompt: [{ type: 'text', text: said }],
+        })
+
+        assert.deepEqual(answer.error, {
+          code: -32603,
+          message: 'Internal error',
+          data: { details: `Hermes could not finish this turn${at}. Its reply says why.` },
+        })
+      }
+      const recorded = outputs.flatMap(
+        (message) => message.params?.update?._meta?.['ai.nuphos/turnTiming']?.error ?? [],
+      )
+
+      assert.deepEqual(recorded, [{ message: 'Internal error' }, { message: 'Internal error' }])
+    },
+    FAILING_HERMES,
+  )
+})
+
+// A Hermes whose turns fail; one asked for `tool` runs a tool first, and loading replays one.
+const FAILING_DAEMON_HERMES = `
+const rl = require('node:readline').createInterface({ input: process.stdin })
+const write = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n')
+const tool = () => write({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'terminal' } } })
+rl.on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  if (m.method === 'session/load' && m.params.sessionId === 'replays') tool()
+  if (m.method !== 'session/prompt')
+    return write({ id: m.id, result: m.method === 'session/new' ? { sessionId: 's1' } : {} })
+  if (m.params.prompt.at(-1).text === 'tool') tool()
+  write({ id: m.id, error: { code: -32603, message: 'Internal error', data: { details: 'admitted_turn_failed' } } })
+})
+`
+
+test("a computer's Hermes daemon is stopped after a failed turn until a tool has run", async (t) => {
+  const computers = []
+  t.after(() => Promise.all(computers.map((dir) => rm(dir, { recursive: true, force: true }))))
+  const computer = async () => {
+    computers.push(await mkdtemp(join(tmpdir(), 'hermes-computer-')))
+    return computers.at(-1)
+  }
+  // One shim is one agent process; the conversation's profile, and its daemon, outlive it.
+  const agent = (home, sessionId, run) =>
+    withShim(
+      'hermes',
+      async ({ call, children }) => {
+        const stops = () => children.filter(({ command }) => command.includes('stop'))
+        const prompt = (text) =>
+          call('session/prompt', { sessionId: 's1', prompt: [{ type: 'text', text }] })
+        await call('initialize', { protocolVersion: 1 })
+        await call('session/load', { ...session(''), sessionId })
+        await run({ prompt, stops, children })
+      },
+      FAILING_DAEMON_HERMES,
+      undefined,
+      { runtimeEnv: { HOME: home, NUPHOS_AGENT_HOME: home } },
+    )
+
+  const home = await computer()
+  await agent(home, 's1', async ({ prompt, stops, children }) => {
+    for (const count of [1, 2]) {
+      assert.ok((await prompt('hi')).error)
+      assert.equal(stops().length, count)
+      assert.deepEqual(stops().at(-1).command, ['hermes', 'gateway', 'stop'])
+      const acp = children.filter(({ command }) => command.includes('acp')).at(-1)
+      assert.equal(stops().at(-1).env.HERMES_HOME, acp.env.HERMES_HOME)
+      // The answer waits for the daemon, so the next turn cannot reach the old one.
+      assert.equal(stops().at(-1).child.exitCode, 0)
+    }
+    // Stopping the daemon kills what its tools left running.
+    assert.ok((await prompt('tool')).error)
+    assert.ok((await prompt('hi')).error)
+    assert.equal(stops().length, 2)
+  })
+  // A daemon that still runs such a process outlives the agent, and Hermes does not replay a
+  // call it has compacted away.
+  await agent(home, 's1', async ({ prompt, stops }) => {
+    assert.ok((await prompt('hi')).error)
+    assert.equal(stops().length, 0)
+  })
+  // A profile that cannot be written to: the turn still ends, and this agent remembers the tool.
+  await agent(await computer(), 's1', async ({ prompt, stops, children }) => {
+    const acp = children.filter(({ command }) => command.includes('acp')).at(-1)
+    await rm(acp.env.HERMES_HOME, { recursive: true })
+    assert.ok((await prompt('tool')).error)
+    assert.ok((await prompt('hi')).error)
+    assert.equal(stops().length, 0)
+  })
+  // A conversation whose tools ran before that was noted.
+  await agent(await computer(), 'replays', async ({ prompt, stops }) => {
+    assert.ok((await prompt('hi')).error)
+    assert.equal(stops().length, 0)
+  })
+})
+
+// Like OpenCode, a resumed session that lost its model's provider comes back on the default.
+// A prompt answers with the model it ran on; `list a,b` changes what the agent offers.
+const goneModelAgent = ({ id = 'model', offered = ['ds/flash', 'go/glm'] } = {}) => `
+const rl = require('node:readline').createInterface({ input: process.stdin })
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+let offered = ${JSON.stringify(offered)}
+let model = 'ds/flash'
+const configOptions = () => [{ id: '${id}', name: 'Model', category: 'model', type: 'select',
+  currentValue: model, options: offered.map((value) => ({ value, name: value })) },
+  { id: 'effort', name: 'Effort', category: 'thought_level', type: 'select',
+    currentValue: 'effort of ' + model, options: [] }]
+rl.on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  const reply = (result) => send({ jsonrpc: '2.0', id: m.id, result })
+  if (m.method === 'session/set_config_option') {
+    if (m.params.configId !== '${id}')
+      return send({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'unknown option' } })
+    if (!offered.includes(m.params.value))
+      return send({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'unknown model' } })
+    model = m.params.value
+  }
+  if (m.method === 'session/prompt') {
+    const { text } = m.params.prompt.at(-1)
+    if (text.startsWith('list ')) {
+      offered = text.slice(5).split(',')
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1',
+        update: { sessionUpdate: 'config_option_update', configOptions: configOptions() } } })
+    }
+    return reply({ stopReason: 'end_turn', ranOn: model })
+  }
+  reply({ sessionId: 's1', configOptions: configOptions() })
+})
+`
+
+async function resumedWith(model, agent, run) {
+  await withShim(
+    'dsh',
+    async ({ call, notifications }) => {
+      await call('initialize', { protocolVersion: 1 })
+      const resumed = await call('session/resume', {
+        ...session('Be Nuphos.'),
+        sessionId: 's1',
+        _meta: { 'ai.nuphos/runtimeDefaults': { model } },
+      })
+      const say = (text) =>
+        call('session/prompt', { sessionId: 's1', prompt: [{ type: 'text', text }] })
+      const pick = (configId, value) =>
+        call('session/set_config_option', { sessionId: 's1', configId, value })
+      await run({ say, pick, notifications, reported: resumed.result.configOptions[0] })
+    },
+    agent,
+  )
+}
+
+test('a resumed session whose chosen model is gone does not run the prompt on another', async () => {
+  await resumedWith('gone/model', goneModelAgent(), async (at) => {
+    const refused = await at.say('hi')
+    assert.equal(refused.result, undefined)
+    assert.match(refused.error.message, /gone\/model is not available/)
+    // The choice is what the session still reports, so the default is not recorded over it.
+    assert.equal(at.reported.currentValue, 'gone/model')
+    assert.equal(
+      at.notifications.at(-1).params.update._meta['ai.nuphos/sessionState'].state,
+      'idle',
+    )
+
+    await at.pick('model', 'go/glm')
+    assert.equal((await at.say('hi')).result.ranOn, 'go/glm')
+  })
+})
+
+test('an empty model list does not count as the chosen model being gone', async () => {
+  await resumedWith('go/glm', goneModelAgent({ offered: [] }), async ({ say }) => {
+    assert.equal((await say('hi')).result.stopReason, 'end_turn')
+  })
+})
+
+for (const id of ['model', 'llm'])
+  test(`a chosen model listed again is set back before the next prompt, as ${id}`, async () => {
+    // Resumed while the list is still loading, so prompts reach the agent and can change it.
+    await resumedWith('late/model', goneModelAgent({ id, offered: [] }), async ({ say }) => {
+      await say('list ds/flash')
+      assert.match((await say('hi')).error.message, /late\/model is not available/)
+    })
+    const agent = goneModelAgent({ id, offered: [] })
+    await resumedWith('late/model', agent, async ({ say, notifications }) => {
+      await say('list ds/flash,late/model')
+      const before = notifications.length
+      assert.equal((await say('hi')).result.ranOn, 'late/model')
+      const updates = notifications.slice(before).map((message) => message.params.update)
+      const settings = updates.find((update) => update.sessionUpdate === 'config_option_update')
+      assert.deepEqual(
+        settings.configOptions.map((option) => option.currentValue),
+        ['late/model', 'effort of late/model'],
+      )
+      const timings = updates.flatMap((update) => update._meta?.['ai.nuphos/turnTiming'] ?? [])
+      assert.deepEqual(
+        timings.map((timing) => timing.model),
+        timings.map(() => 'late/model'),
+      )
+    })
+  })
+
+test('a returned model the agent will not switch to keeps the prompt refused', async () => {
+  const stubborn = goneModelAgent({ offered: [] }).replace(
+    '!offered.includes(m.params.value)',
+    'true',
+  )
+  await resumedWith('late/model', stubborn, async ({ say }) => {
+    await say('list ds/flash,late/model')
+    assert.match((await say('hi')).error.message, /late\/model is not available/)
+  })
+})
+
+test('every prompt queued behind a refused one is answered', async () => {
+  await resumedWith('late/model', goneModelAgent({ offered: [] }), async ({ say }) => {
+    const [first, ...queued] = await Promise.all(['list ds/flash', 'two', 'three'].map(say))
+    assert.equal(first.result.stopReason, 'end_turn')
+    for (const reply of queued) assert.match(reply.error.message, /late\/model is not available/)
+  })
+})
+
+test('OpenCode keeps refusing a gone model after the folder’s settings are allowed', async () => {
+  await openProject(
+    async ({ call, folder, prompt, card, answer, calls }) => {
+      await call('session/load', {
+        ...session('Be Nuphos.'),
+        sessionId: 's1',
+        cwd: folder,
+        _meta: {
+          ...session('Be Nuphos.')._meta,
+          'ai.nuphos/runtimeDefaults': { model: 'gone/model' },
+        },
+      })
+      const running = prompt()
+      answer(await card(1), 'once')
+      assert.match((await running).error.message, /gone\/model is not available/)
+      assert.equal(calls().filter(([, method]) => method === 'session/prompt').length, 0)
+    },
+    (log) => recordingAgent(log, goneModelAgent()),
+  )
+})
+
+test('a refused pick of the gone model keeps it held', async () => {
+  await resumedWith('gone/model', goneModelAgent(), async ({ say, pick }) => {
+    assert.ok((await pick('model', 'gone/model')).error)
+    assert.match((await say('hi')).error.message, /gone\/model is not available/)
+  })
+})
+
+test('another pick releases the gone model whatever the model option is called', async () => {
+  await resumedWith('gone/model', goneModelAgent({ id: 'llm' }), async ({ say, pick }) => {
+    await pick('llm', 'go/glm')
+    assert.equal((await say('hi')).result.ranOn, 'go/glm')
+  })
+})
+
+test('OpenCode does not hold a session to a model nobody picked', async () => {
+  await withShim(
+    'opencode',
+    async ({ call }) => {
+      await call('initialize', { protocolVersion: 1 })
+      await call('session/new', session('Be Nuphos.'))
+      const resumed = await call('session/resume', {
+        ...session('Be Nuphos.'),
+        sessionId: 's1',
+        _meta: {
+          ...session('Be Nuphos.')._meta,
+          'ai.nuphos/runtimeDefaults': { model: 'ds/flash' },
+        },
+      })
+      assert.equal(resumed.result.configOptions[0].currentValue, 'go/glm')
+    },
+    // The default it started on is gone by the resume.
+    goneModelAgent().replace(
+      "reply({ sessionId: 's1', configOptions: configOptions() })",
+      "if (m.method === 'session/resume') { offered = ['go/glm']; model = 'go/glm' }\n  reply({ sessionId: 's1', configOptions: configOptions() })",
+    ),
+  )
 })

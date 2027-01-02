@@ -1,13 +1,12 @@
 import { tool } from 'ai'
 import { z } from 'zod'
 
-import { getSessionBypass } from './auto-mode/store'
 import { FACE_NAME } from './bot-avatars'
 import { FACE_REFUSED, faceRefusal, faceUnavailable } from './bot-faces'
 import { botInstructions, refusedRewrite } from './bot-instructions'
-import { createBot } from './bots'
+import { BOT_INSTRUCTIONS_LIMIT, BOT_PERSONA_HEADING } from './bot-persona'
+import { sharedInstructions } from './db/channel-setup'
 import {
-  credentialSourceOf,
   getConversation,
   getConversations,
   getConversationTranscriptForAgent,
@@ -17,6 +16,7 @@ import {
 import { getLiveTurn } from './live-turn'
 import { titleOf } from './title-schema'
 import { createCoordinationTools } from './tools-coordination'
+import { createBotTool } from './tools-create-bot'
 import { renameConversationTool } from './tools-rename'
 import { conversationSummary } from './tools-session-summary'
 import { withLabel } from './tools-skilled/labeling'
@@ -32,21 +32,15 @@ const READ_DESCRIPTION =
   'A Nuphos session link (`/teams/<team>/agent/<session_id>` or `nuphos://thread/<session_id>`) in a message names a conversation; pass its last segment as session_id. ' +
   'Pages by message index — pass the returned next_index to continue. Read only the window you need. ' +
   'A turn still running is the last line of the last page, marked in progress with its start and last update times, and returned in in_progress; once it ends it is replaced by the stored message. ' +
-  "A Bot's current standing instructions are returned in full in instructions, whatever its transcript shows. " +
+  "A Bot's current standing instructions are returned in full, whatever its transcript shows: in instructions for your own, in sharedInstructions for a teammate's. " +
   'Turn termination records are returned separately in turn_diagnostics, even when transcript text is truncated; timestamps describe backend observations and missing fields were not recorded. ' +
   'Tool inputs/outputs are omitted by default to keep the transcript small; set include_tool_details only when the exact command or result matters.'
 
 const UPDATE_SELF_DESCRIPTION =
   'Change who you are, when this conversation is a Bot: your name, your face, or your standing instructions. ' +
   'People see the new name and face in the sidebar and titlebar; the instructions apply from your next turn. ' +
-  'Use it when the person you work for tells you what you are for, what to call you, how to behave, or asks you to change any of that — draft the instructions from the conversation, in the second person, and send the whole new text. ' +
+  'Use it when the person you work for tells you what you are for, what to call you, how to behave, corrects you in a way that should stick, or asks you to change any of that — draft the instructions from the conversation, in the second person, and send the whole new text. ' +
   'Pass only the fields that change. Only the owner of a Bot can change it, and a Task (a conversation without a face) cannot use it.'
-
-const CREATE_BOT_DESCRIPTION =
-  'Create a new Bot: a persistent agent with its own name, face and standing instructions, as "+ New Bot" does. ' +
-  'Use it only when the person you work for explicitly asks for a new Bot; to delegate or background work, use create_thread instead. ' +
-  'The Bot belongs to that person and is their 1:1 chat with it; it starts idle on their default agent, in your own permission mode. ' +
-  'Pass instructions in the second person, drafted from what they asked for. Returns its session_id.'
 
 const face = z.string().regex(FACE_NAME).optional()
 
@@ -151,6 +145,10 @@ export function createSessionTools(
               }),
             ]
           : page.lines
+        const { instructions, kind } = page.conversation
+        // A chat's is shared with its members, and a teammate's is theirs: both
+        // are returned as channel_read returns them.
+        const shared = kind === 'channel' || page.conversation.userId !== userId
 
         return {
           session_id: page.conversation.sessionId,
@@ -158,9 +156,8 @@ export function createSessionTools(
           created_at: page.conversation.createdAt.toISOString(),
           message_count: page.conversation.messageCount,
           ...(session_id === conversationId ? { is_current_conversation: true } : {}),
-          ...(page.conversation.instructions
-            ? { instructions: page.conversation.instructions }
-            : {}),
+          ...(shared ? sharedInstructions(page.conversation) : {}),
+          ...(instructions && !shared ? { instructions } : {}),
           turn_diagnostics: page.turnDiagnostics,
           ...(live
             ? {
@@ -190,7 +187,9 @@ export function createSessionTools(
     avatar: face.describe(`Your new face, by name, such as 07-ada.${FACE_REFUSED}`),
     instructions: botInstructions
       .optional()
-      .describe('Your complete standing instructions, replacing the old ones. Empty clears them.'),
+      .describe(
+        `Your complete standing instructions, up to ${String(BOT_INSTRUCTIONS_LIMIT)} characters, replacing the old ones. Keep a "${BOT_PERSONA_HEADING}" section as it is unless asked to change it. Empty clears them.`,
+      ),
   }
   const update_self = withLabel(
     tool({
@@ -233,64 +232,12 @@ export function createSessionTools(
     updateSelfShape,
   )
 
-  const createBotShape = {
-    name: titleOf(120).describe('Its name, 1–120 characters.'),
-    avatar: face.describe(
-      `Its face, by name, such as 07-ada; one is picked otherwise.${FACE_REFUSED}`,
-    ),
-    instructions: botInstructions
-      .optional()
-      .describe('Its standing instructions, in the second person.'),
-    public: z
-      .boolean()
-      .optional()
-      .describe(
-        'Whether teammates may find it, add it to chats and message it directly. Defaults to false; set it only when the user asks.',
-      ),
-  }
-  const create_bot = withLabel(
-    tool({
-      description: CREATE_BOT_DESCRIPTION,
-      inputSchema: z.object(createBotShape),
-      execute: async ({ name, avatar, instructions, public: visible = false }) => {
-        if (await faceUnavailable(teamId, avatar)) return faceRefusal(teamId, avatar)
-        // Never more access than the caller has, as create_thread does.
-        const maker = await credentialSourceOf(conversationId)
-        const bot = await createBot(
-          userId,
-          teamId,
-          { sameAs: conversationId },
-          {
-            source: { via: 'create_bot', sessionId: conversationId },
-            credentialAccess: maker?.credentialAccess ?? null,
-            title: name,
-            avatar,
-            public: visible,
-          },
-        )
-        const saved =
-          !instructions || (await updateBotSelf(bot.sessionId, userId, teamId, { instructions }))
-
-        return {
-          session_id: bot.sessionId,
-          name: bot.title,
-          avatar: bot.avatar,
-          public: bot.public,
-          full_access: await getSessionBypass(bot.sessionId, userId),
-          ...(saved ? {} : { error: 'The Bot was created, but its instructions were not saved.' }),
-          _links: { web: `/teams/${teamId}/agent/${bot.sessionId}` },
-        }
-      },
-    }),
-    createBotShape,
-  )
-
   return {
     ...createCoordinationTools(userId, conversationId, teamId),
     list_recent_conversations,
     read_conversation,
     rename_conversation: renameConversationTool(userId, conversationId, teamId),
     update_self,
-    create_bot,
+    create_bot: createBotTool(userId, conversationId, teamId),
   }
 }

@@ -1,5 +1,8 @@
 // When a live conversation session has to be handed its context again before
 // the next prompt, rather than reusing what the runtime already holds.
+import { getConversationPreviewAttachment } from '@/lib/agent/db'
+import { replacementPick } from '@/lib/agent/db/restart-on-saved-pick'
+
 import { storedPick } from './session-config-options'
 
 import type { TeamSession } from './team-openab-runtime'
@@ -49,4 +52,24 @@ export function turnDefaults(
   attachment: Parameters<typeof storedPick>[0] | null,
 ) {
   return attachment ? storedPick(attachment) : session.runtime?.defaults
+}
+
+// For a resume outside a turn. A pick made since the last one is only in the database: a
+// restarted agent that loads with the session's older pick runs it, then reports it over the
+// new one. Unreadable, the resume goes on with what the session holds.
+export async function storedRuntime(session: TeamSession) {
+  const attachment = await getConversationPreviewAttachment(
+    session.conversationId,
+    session.teamId,
+  ).catch(() => null)
+
+  const pick = await replacementPick(session.conversationId, session.teamId).catch(() => undefined)
+
+  return (
+    session.runtime && {
+      ...session.runtime,
+      defaults: turnDefaults(session, attachment),
+      replacementDefaults: pick,
+    }
+  )
 }

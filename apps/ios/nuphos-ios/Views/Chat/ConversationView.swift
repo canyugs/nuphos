@@ -13,6 +13,9 @@ struct ConversationView: View {
     @State private var draft = ""
     @State private var reactingTo: ReactionTarget?
     @State private var toolDetail: ChatPart.ToolPart?
+    /// This Task's open questions, and the one whose sheet is open.
+    @State private var questions: OpenQuestions?
+    @State private var round: InboxRound?
     @State private var openCard: ToolCard?
     /// A plan link tapped in the transcript.
     @State private var planLink: PlanLink.Target?
@@ -50,6 +53,8 @@ struct ConversationView: View {
     /// The dock shows the owner's own computer, so only the owner gets it.
     private var hasDock: Bool { !session.isNew && session.ownsChat }
     @State private var referencedAgents = ReferencedAgents()
+    @State private var jump: TranscriptJump?
+    @State private var readingBack = false
 
     private var taskOptions: some View {
         Menu {
@@ -147,6 +152,22 @@ struct ConversationView: View {
     private var rows: [ChatRow] {
         let devices = store.agentDevicesLoaded || store.agentDevicesError ? store.agentDevices : nil
         return ChatRow.rows(for: session, presence: .of(conversationRuntime?.local, devices: devices))
+            + ChatRow.questions(questions?.list ?? [], messages: session.messages)
+    }
+
+    private func readQuestions() async {
+        let id = session.sessionId
+        await questions?.refresh { BotQuestions.open(rows: $0.filter { $0.sessionId == id }) }
+    }
+
+    /// Read again when a turn starts or ends, and while the chat is open, as the summary panel does.
+    private func watchQuestions() async {
+        guard !session.isNew else { return }
+        if questions == nil { questions = OpenQuestions(token: store.token, teamId: session.teamId) }
+        while !Task.isCancelled {
+            await readQuestions()
+            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+        }
     }
 
     /// Shown instead of the transcript while it loads or after it failed.
@@ -169,6 +190,39 @@ struct ConversationView: View {
         }
     }
 
+    /// Opened from an Inbox mention: the message to go to, until it is in view or known to be gone.
+    private var wanted: String? { ChannelPostJump.shared.pending[session.sessionId] }
+
+    /// Changes whenever the message to go to may have come within reach.
+    private var reach: [String?] {
+        guard let wanted else { return [] }
+        return [wanted, showsTranscript && !session.loading ? "read" : nil,
+                session.streaming || session.transportStreaming ? "running" : nil, session.has(wanted) ? "here" : nil]
+    }
+
+    /// Goes to the message once the conversation has been read, reading further back for an older
+    /// one between turns. A message that is gone leaves the conversation at its end.
+    private func showWanted() {
+        guard let wanted, showsTranscript, !session.loading else { return }
+        if goTo(wanted) { return }
+        guard !readingBack, !session.streaming, !session.transportStreaming else { return }
+        readingBack = true
+        Task {
+            await session.loadBack(to: wanted)
+            readingBack = false
+            // A turn that started meanwhile is waited for.
+            guard self.wanted == wanted, session.has(wanted) || !(session.streaming || session.transportStreaming) else { return }
+            if !goTo(wanted) { ChannelPostJump.shared.pending[session.sessionId] = nil }
+        }
+    }
+
+    private func goTo(_ messageId: String) -> Bool {
+        guard session.has(messageId), let row = ChatRow.rowID(for: messageId, in: rows) else { return false }
+        ChannelPostJump.shared.pending[session.sessionId] = nil
+        jump = TranscriptJump(rowID: row, animated: false)
+        return true
+    }
+
     private var showsTranscript: Bool { session.loaded && !session.awaitingReplay && session.loadError == nil }
 
     var body: some View {
@@ -182,7 +236,8 @@ struct ConversationView: View {
             #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sheet(isPresented: $summaryOpen) {
+        // The summary answers questions too, so closing it reads the chat's again.
+        .sheet(isPresented: $summaryOpen, onDismiss: { Task { await readQuestions() } }) {
             AgentSummaryPanel(session: session, close: { summaryOpen = false }, archive: archiveTask, editTrigger: { message in
                 draft = message
                 summaryOpen = false
@@ -294,6 +349,15 @@ struct ConversationView: View {
             Button("OK") { session.stopNotice = nil }
         }
         .sheet(item: $toolDetail) { ToolDetailSheet(part: $0, session: session) }
+        .task(id: "\(session.sessionId) \(session.isNew) \(session.isStreaming)") { await watchQuestions() }
+        .sheet(item: $round) { round in
+            if let questions {
+                InboxRoundSheet(inbox: questions, round: round, inInbox: false, botId: session.sessionId) { url in
+                    self.round = nil
+                    open(link: url)
+                }
+            }
+        }
         .sheet(item: $reactingTo) { target in
             ReactionPicker { emoji in
                 let server = session.messages.last { $0.id == target.id }?.reactions ?? []
@@ -367,6 +431,7 @@ struct ConversationView: View {
             }
             #endif
         }
+        .onChange(of: reach, initial: true) { showWanted() }
         // A queued send may wait on its computer: read the runtimes again so its state shows.
         .task(id: session.queuedSends) {
             await store.loadRuntimes()
@@ -517,7 +582,7 @@ struct ConversationView: View {
         #if os(iOS)
         TranscriptList(rows: showsTranscript ? rows : [], submittedRowID: session.lastSubmittedRowID, sessionID: session.sessionId,
                        composer: AnyView(composer.environment(store).readableWidth()), placeholder: AnyView(placeholder),
-                       topInset: ReadAloud.shared.capsuleInset(in: session.sessionId)) { row in
+                       jump: jump, topInset: ReadAloud.shared.capsuleInset(in: session.sessionId)) { row in
             AnyView(rowView(row)
                 .padding(.horizontal, 16)
                 .padding(.bottom, rowSpacing(row))
@@ -609,6 +674,7 @@ struct ConversationView: View {
         case .activity, .hint, .event: 18
         case .answered: 6
         case .channel: 0
+        case .question: 14
         }
     }
 
@@ -666,6 +732,14 @@ struct ConversationView: View {
             MemoryPill(created: created, updated: updated)
         case .memoryRecall(_, let entries, let fetched):
             MemoryRecallPill(entries: entries, fetched: fetched)
+        case .question(let question):
+            VStack(alignment: .leading, spacing: 4) {
+                QuestionBubble(question: question) { round = InboxRound(only: question) }
+                if let failure = questions?.failures[question.id] {
+                    Text(verbatim: failure).font(.footnote).foregroundStyle(.red)
+                        .accessibilityIdentifier("chat.decision.failure")
+                }
+            }
         case .downloads(_, let groupId):
             TransferCard(groupId: groupId, fromUser: false, session: session)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -675,10 +749,11 @@ struct ConversationView: View {
             if let sending = session.sending {
                 SendingBubble(submission: sending.submission, progress: sending.progress, onCancel: session.cancelSending)
             }
-        case .failed:
+        case .failed(let error):
             if let submission = session.failedSubmission {
-                FailedBubble(submission: submission, reason: ComputerPresence.of(conversationRuntime?.local, devices: nil).reword(session.error), onRetry: session.retryFailed, onEdit: session.editFailed,
-                             ask: signInAskRow(for: row))
+                FailedBubble(submission: submission, reason: ComputerPresence.of(conversationRuntime?.local, devices: nil).reword(error), onRetry: session.retryFailed, onEdit: session.editFailed,
+                             ask: signInAskRow(for: row),
+                             onSwitchRuntime: session.canManage && AgentChatAPI.switchRuntimeErrors.contains(error ?? "") ? { showRuntimes = true } : nil)
             }
         case .hint(let id, let text, let isError):
             // A runtime that can't take the turn: moving the conversation is the way on.
@@ -957,6 +1032,8 @@ struct FailedBubble: View {
     let onEdit: () -> Void
     /// Set when the message was refused because the agent is signed out and someone else can sign it in.
     var ask: HintRow.Ask? = nil
+    /// Set when another runtime is the way past the refusal.
+    var onSwitchRuntime: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
@@ -991,6 +1068,9 @@ struct FailedBubble: View {
                     .font(Theme.Text.caption)
                     .foregroundStyle(Theme.muted)
                     .multilineTextAlignment(.trailing)
+            }
+            if let onSwitchRuntime {
+                SwitchRuntimeButton(action: onSwitchRuntime)
             }
             if let status = ask?.status {
                 Text(status)
@@ -1156,7 +1236,7 @@ struct EventLine: View {
     private func channelNotice(_ channelId: String) -> some View {
         if let onLink, let teamId, let link = SessionLink.url(teamId: teamId, sessionId: channelId) {
             Button {
-                if let post = event.post { ChannelPostJump.pending[channelId] = post.id }
+                if let post = event.post { ChannelPostJump.shared.pending[channelId] = post.id }
                 onLink(link)
             } label: { channelLine.frame(minHeight: event.post == nil ? nil : 44).contentShape(Rectangle()) }
                 .buttonStyle(.plain)

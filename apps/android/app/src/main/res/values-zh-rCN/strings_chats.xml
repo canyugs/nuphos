@@ -26,6 +26,12 @@
     <string name="chats_empty_title">还没有 Bot</string>
     <string name="chats_empty_body">Bot 是可以聊天、交办工作的队友。点按 + 建立你的第一个 Bot。</string>
     <string name="chats_more_actions">更多操作</string>
+    <string name="chats_search">搜索</string>
+    <string name="chats_search_placeholder">在对话中查找</string>
+    <string name="chats_search_loading">正在加载更早的消息…</string>
+    <string name="chats_search_failed">无法加载更早的消息</string>
+    <string name="chats_search_none">没有匹配项</string>
+    <string name="chats_search_unreadable">部分消息无法解密，因此没有搜索。</string>
     <string name="chats_is_typing">%1$s 正在输入</string>
     <string name="chats_is_thinking">%1$s 正在思考</string>
     <string name="chats_working_two">%1$s 和 %2$s 正在处理…</string>
@@ -117,4 +123,6 @@
     <string name="chats_working_open">打开任务</string>
     <string name="chats_link_running_for">运行中 · %1$s</string>
     <string name="chats_link_no_access">无权访问</string>
+    <string name="md_empty">此文件为空。</string>
+    <string name="md_unavailable">无法预览</string>
 </resources>

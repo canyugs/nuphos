@@ -3,6 +3,7 @@ import clsx from 'clsx'
 import { useEffect, useRef, useState } from 'react'
 
 import { t } from '../../i18n'
+import { isImeEnter } from '../../lib/imeEnter'
 import { isImeEscape } from '../../lib/imeEscape'
 
 import { PRIMARY } from './helpers'
@@ -18,15 +19,39 @@ const HANDLE: CSSProperties = {
   border: '2px solid rgb(var(--color-background-base))',
 }
 
-export function FrameHandles({ visible }: { visible: boolean }) {
+export function FrameHandles({ visible, connectable }: { visible: boolean; connectable: boolean }) {
   const style = { ...HANDLE, opacity: visible ? 1 : 0 }
 
   return (
     <>
-      <Handle type="source" position={Position.Top} id="top" style={style} />
-      <Handle type="source" position={Position.Right} id="right" style={style} />
-      <Handle type="source" position={Position.Bottom} id="bottom" style={style} />
-      <Handle type="source" position={Position.Left} id="left" style={style} />
+      <Handle
+        isConnectable={connectable}
+        type="source"
+        position={Position.Top}
+        id="top"
+        style={style}
+      />
+      <Handle
+        isConnectable={connectable}
+        type="source"
+        position={Position.Right}
+        id="right"
+        style={style}
+      />
+      <Handle
+        isConnectable={connectable}
+        type="source"
+        position={Position.Bottom}
+        id="bottom"
+        style={style}
+      />
+      <Handle
+        isConnectable={connectable}
+        type="source"
+        position={Position.Left}
+        id="left"
+        style={style}
+      />
     </>
   )
 }
@@ -41,17 +66,18 @@ export function EditableTitle({
   value: string
   placeholder: string
   className?: string
-  onChange: (next: string) => void
+  /** Absent: the title is only shown. */
+  onChange?: (next: string) => void
 }) {
   const [draft, setDraft] = useState<string | null>(null)
 
   if (draft === null) {
     return (
       <span
-        className={clsx('cursor-text truncate', className)}
+        className={clsx('truncate', onChange && 'cursor-text', className)}
         onDoubleClick={(e) => {
           e.stopPropagation()
-          setDraft(value)
+          if (onChange) setDraft(value)
         }}
       >
         {value || placeholder}
@@ -62,7 +88,7 @@ export function EditableTitle({
     const next = draft.trim()
 
     setDraft(null)
-    if (next !== value) onChange(next || placeholder)
+    if (next !== value) onChange?.(next || placeholder)
   }
 
   return (
@@ -74,8 +100,7 @@ export function EditableTitle({
       onBlur={finish}
       onKeyDown={(e) => {
         e.stopPropagation()
-        if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229)
-          finish()
+        if (e.key === 'Enter' && !isImeEnter(e.nativeEvent)) finish()
         if (e.key === 'Escape' && !isImeEscape(e.nativeEvent)) setDraft(null)
       }}
       aria-label={t('Title')}

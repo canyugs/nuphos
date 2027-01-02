@@ -3,8 +3,13 @@ import { z } from 'zod'
 import { fullAccessFrom } from '@/lib/agent/auto-mode/start-mode'
 import { BOT_AVATAR_BACKGROUNDS, FACE_NAME } from '@/lib/agent/bot-avatars'
 import { faceUnavailable } from '@/lib/agent/bot-faces'
-import { BOT_INSTRUCTIONS_LIMIT, botInstructions } from '@/lib/agent/bot-instructions'
-import { BOT_PERSONAS, botPersonaFit, botPersonaState } from '@/lib/agent/bot-persona'
+import { botInstructions } from '@/lib/agent/bot-instructions'
+import {
+  BOT_INSTRUCTIONS_LIMIT,
+  BOT_PERSONAS,
+  botPersonaFit,
+  botPersonaState,
+} from '@/lib/agent/bot-persona'
 import { createBot } from '@/lib/agent/bots'
 import { steerMembershipNotice } from '@/lib/agent/channel-membership-notice'
 import { getReadableConversation, setConversationAvatar, updateBotSelf } from '@/lib/agent/db'
@@ -16,6 +21,7 @@ import {
 } from '@/lib/claude-code-preview/runtime-routing'
 import { AppError } from '@/lib/errors'
 import { pruneAvatars, storeAvatar } from '@/lib/identity/avatar-upload'
+import { isAgentCredential } from '@/lib/identity/cli-token-access'
 import { avatarBodyLimit } from '@/routes/auth'
 
 import { agent } from './router'
@@ -50,7 +56,9 @@ agent.patch('/conversations/:sessionId/avatar', async (c) => {
   if (avatar && avatar !== conversation.avatar && (await faceUnavailable(teamId, avatar)))
     throw new AppError(400, 'invalid_request', 'That avatar is not available')
 
-  if (!(await setConversationAvatar(sessionId, avatar, userId, background))) {
+  const byAgent = isAgentCredential(c.get('cliToken'))
+
+  if (!(await setConversationAvatar(sessionId, avatar, userId, background, byAgent))) {
     if (body.data.avatar !== null && !conversation.avatar)
       throw new AppError(400, 'invalid_request', 'Only a Bot has a face to change')
     throw new AppError(404, 'not_found', 'Conversation not found')

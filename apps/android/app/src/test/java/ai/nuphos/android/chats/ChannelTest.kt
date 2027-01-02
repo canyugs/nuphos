@@ -18,8 +18,10 @@ import ai.nuphos.android.model.ConversationScope
 import ai.nuphos.android.model.HomePage
 import ai.nuphos.android.model.InputRequest
 import ai.nuphos.android.model.PersonMention
+import ai.nuphos.android.model.ToolCard
 import ai.nuphos.android.session.BotQuestion
 import ai.nuphos.android.session.ChannelSession
+import ai.nuphos.android.vault.TeamText
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -71,6 +73,17 @@ class ChannelTest {
     @Test fun aPostATaskWroteInItsBotsNameIsTheBots() {
         val post = ChannelPost.from(message(agent.replace(""""sourceSessionId":"agent-ops"""", """"sourceSessionId":"task-under-ops"""")))!!
         assertEquals("agent-ops", post.senderId)
+    }
+
+    @Test fun aPostCarriesItsArtifactAndTheChatShowsItOnce() {
+        val report = """{"type":"tool-render_artifact","toolCallId":"call-1","state":"output-available","input":{"artifactId":"report","title":"Latency report","kind":"html","content":"<h1>Latency</h1>"}}"""
+        val post = ChannelPost.from(message(agent.replace("""{"type":"text","text":"Screenshots:"}""", report)))!!
+        assertEquals(listOf(ToolCard.Artifact("call-1", "Latency report", "html", "<h1>Latency</h1>")), post.artifacts)
+        // A person's message cannot bring one.
+        assertNull(ChannelPost.from(message(person.replace("""{"type":"text","text":"Morning!"}""", report))))
+        // The Bot's own turn made the same call: the post's card is the only one.
+        val items = ChannelPost.items(listOf(post), emptyList(), emptyList(), cards = listOf(Instant.now() to post.artifacts[0]))
+        assertTrue(items.none { it is ChannelItem.Card })
     }
 
     @Test fun aReplyReadsTheQuoteTheServerStored() {
@@ -214,6 +227,8 @@ class ChannelTest {
             const val POST = """{"id":"m1","role":"user","metadata":{"version":1,"sender":{"type":"user","id":"d","displayName":"D"},"sentAt":"2026-11-03T09:20:00Z"},"parts":[{"type":"text","text":"hi"}]}"""
         }
         var details = mutableListOf<Int>()
+        /** With this many posts, "p1" the oldest, a read gives the newest of them. */
+        var history = 0
         var stamp = "t1"; var count = 1
         var title = "release-planning"; var avatar = "05"
         var activity: Int? = null
@@ -224,6 +239,11 @@ class ChannelTest {
         override suspend fun detail(tail: Int): AgentConversationDetail {
             details += tail
             if (failDetail) error("offline")
+            if (history > 0) {
+                val from = maxOf(0, history - tail)
+                val posts = (from until history).joinToString(",") { POST.replace("\"m1\"", "\"p${it + 1}\"") }
+                return Http.json.decodeFromString("""{"kind":"channel","title":"$title","transcriptUpdatedAt":"$stamp","messageCount":$history,"activitySeq":${activity ?: history},"messagesFirstIndex":$from,"messages":[$posts]}""")
+            }
             val mine = landed?.let { ",{\"id\":\"$it\",\"role\":\"user\",\"metadata\":{\"version\":1,\"sender\":{\"type\":\"user\",\"id\":\"me\",\"displayName\":\"Me\"},\"sentAt\":\"2026-11-03T09:40:00Z\"},\"parts\":[{\"type\":\"text\",\"text\":\"Posted\"}]}" }.orEmpty()
             val post = if (tail == 1) "" else POST + mine
             val answer: AgentConversationDetail = Http.json.decodeFromString(
@@ -235,6 +255,19 @@ class ChannelTest {
         }
         /** Holds an answer back once the server has made it. */
         var heldDetail: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        val befores = mutableListOf<Int>()
+        /** A search's pages are of this many posts here. */
+        var page = 40
+        /** What each post of [history] says, and the one that does not decrypt. */
+        var words: (Int) -> String = { "hi" }
+        override suspend fun before(before: Int): AgentConversationDetail {
+            befores += before
+            if (failDetail) error("offline")
+            val end = minOf(before, history); val from = maxOf(0, end - page)
+            return Http.json.decodeFromString("""{"messagesFirstIndex":$from,"messages":[${(from until end).joinToString(",") {
+                POST.replace("\"m1\"", "\"p${it + 1}\"").replace("\"hi\"", kotlinx.serialization.json.JsonPrimitive(words(it + 1)).toString())
+            }}]}""")
+        }
         var listed = listOf(ChannelAgent("agent-ops", "Release ops"))
         override suspend fun agents(): List<ChannelAgent> { agentsCalls++; return listed }
         override suspend fun attachment(groupId: String): TransferDownloadGroup {
@@ -279,6 +312,91 @@ class ChannelTest {
             if (wake) wakeConflict?.let { throw it }
             return statusChecks.size > onlineAfter
         }
+    }
+
+    @Test fun aJumpToAnOlderPostReadsBackToItAndLaterReadsKeepIt() = runTest {
+        val transport = FakeTransport().apply { history = 500 }
+        val session = ChannelSession("team", "chat-release", "Chat", transport)
+        session.refresh(force = true)
+        assertFalse(session.stored.any { it.id == "p5" })
+        session.loadBack("p5")
+        assertEquals(500, session.stored.size); assertEquals("p1", session.stored.first().id)
+        transport.stamp = "t2"; transport.history = 501
+        session.refresh(force = true)
+        assertTrue("The next read keeps the post in view", session.stored.any { it.id == "p5" })
+        val reads = transport.details.size
+        session.loadBack("p5")
+        assertEquals("A post already read is not read again", reads, transport.details.size)
+    }
+
+    @Test fun aSearchFindsAPostAnywhereInTheChat() = runTest {
+        val transport = FakeTransport().apply {
+            history = 2_500; page = 1_000
+            words = { when (it) { 3 -> "The **staging** key rotates"; 7 -> TeamText.UNREADABLE + "staging"; 2_400 -> "Staging\nkey is [here](https://example.com/vault)"; else -> "hi" } }
+        }
+        val session = ChannelSession("team", "chat-release", "Chat", transport)
+        session.refresh(force = true)
+        val search = session.search()
+        search.match("staging key")
+        assertFalse("Nothing is read yet", search.complete)
+        search.read()
+        assertEquals(listOf(Int.MAX_VALUE, 1_500, 500), transport.befores)
+        search.match("staging key")
+        assertEquals("Newest first, in any case, as it reads", listOf("p2400", "p3"), search.hits.map { it.id })
+        assertTrue(search.complete); assertTrue("p7 did not decrypt", search.unreadable)
+        search.hits.last().excerpt.let { assertEquals("staging key", it.text.substring(it.mention!!)) }
+        search.match("example.com/VAULT")
+        assertEquals("A link's address", listOf("p2400"), search.hits.map { it.id })
+        search.match("nothing like it")
+        assertTrue(search.hits.isEmpty())
+
+        session.showOlder(search.postsAround("p3"))
+        assertEquals("p1", session.stored.first().id); assertEquals((1..2_500).map { "p$it" }, session.stored.map { it.id })
+        transport.stamp = "t2"; transport.history = 2_501
+        session.refresh(force = true)
+        assertEquals("The next read keeps the post in view", (1..2_501).map { "p$it" }, session.stored.map { it.id })
+        transport.stamp = "t3"; transport.history = 2_900
+        session.refresh(force = true)
+        assertEquals("A read past the ones shown leaves no gap", "p2701", session.stored.first().id)
+    }
+
+    @Test fun aSearchThatFailsGoesOnFromThere() = runTest {
+        val transport = FakeTransport().apply { history = 60; words = { "post $it" } }
+        val search = ChannelSession("team", "chat-release", "Chat", transport).search()
+        transport.failDetail = true
+        search.read()
+        assertTrue(search.failed)
+        transport.failDetail = false
+        search.read()
+        assertFalse(search.failed)
+        search.match("post 1")
+        assertEquals(listOf(Int.MAX_VALUE, Int.MAX_VALUE, 20), transport.befores)
+        assertEquals((19 downTo 10).map { "p$it" } + "p1", search.hits.map { it.id })
+        assertTrue(search.complete); assertFalse(search.unreadable)
+    }
+
+    @Test fun aJumpToAPostNewerThanTheKeptCopyReadsTheChatAgain() = runTest {
+        val transport = FakeTransport().apply { history = 60 }
+        val session = ChannelSession("team", "chat-release", "Chat", transport)
+        session.refresh(force = true)
+        transport.stamp = "t2"; transport.history = 90
+        session.loadBack("p61")
+        assertTrue("The post added since the last read is there", session.stored.any { it.id == "p61" })
+        assertEquals("One more read, of the usual size", listOf(ChannelSession.TAIL, ChannelSession.TAIL), transport.details)
+    }
+
+    @Test fun aJumpToAPostThatIsGoneOrCannotBeReadLeavesTheChat() = runTest {
+        val transport = FakeTransport().apply { history = 500 }
+        val session = ChannelSession("team", "chat-release", "Chat", transport)
+        session.refresh(force = true)
+        transport.failDetail = true
+        session.loadBack("p5")
+        assertEquals("p500", session.stored.last().id); assertEquals(200, session.stored.size)
+        transport.failDetail = false
+        session.loadBack("deleted")
+        assertEquals("p500", session.stored.last().id)
+        session.refresh(force = true)
+        assertEquals("Later reads are the usual size again", ChannelSession.TAIL, transport.details.last())
     }
 
     /** With the chat closed nothing takes a failed post back into the composer before the next one fails. */

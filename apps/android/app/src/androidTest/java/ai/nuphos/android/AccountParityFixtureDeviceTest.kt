@@ -168,7 +168,7 @@ class AccountParityFixtureDeviceTest {
                     }
                     request.method == "GET" && path == "/invitations" -> """{"invitations":[]}"""
                     request.method == "GET" && path == "/teams" -> if (draftNavigation) """{"teams":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaa","name":"Draft fixture"},{"id":"bbbbbbbbbbbbbbbbbbbbbbbb","name":"Other draft fixture"}]}""" else if (draftTeam) """{"teams":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaa","name":"Draft fixture"}]}""" else """{"teams":[]}"""
-                    request.method == "GET" && path == "/teams/aaaaaaaaaaaaaaaaaaaaaaaa/connectors" -> """{"aws":[],"gcp":[],"cloudflare":[],"linode":[],"hetzner":[],"tencent":[],"aliyun":[],"volcengine":[],"azure":[],"huawei":[],"vanta":[],"secureframe":[],"sonarqube":[],"notion":[],"onprem":[],"upstash":[],"resend":[],"posthog":[],"betterstack":[],"uptimeKuma":[],"tailscale":[],"zeabur":[],"github":[],"gitlab":[],"grafana":[],"linear":[],"jira":[],"asana":[],"sentry":[]}"""
+                    request.method == "GET" && path == "/teams/aaaaaaaaaaaaaaaaaaaaaaaa/connectors" -> """{"aws":[],"gcp":[],"cloudflare":[],"linode":[],"hetzner":[],"tencent":[],"aliyun":[],"volcengine":[],"azure":[],"huawei":[],"vanta":[],"secureframe":[],"sonarqube":[],"notion":[],"onprem":[],"upstash":[],"resend":[],"posthog":[],"betterstack":[],"uptimeKuma":[],"tailscale":[],"github":[],"gitlab":[],"grafana":[],"linear":[],"jira":[],"asana":[],"sentry":[]}"""
                     draftTeam && request.method == "GET" && path == "/teams/aaaaaaaaaaaaaaaaaaaaaaaa/members" -> """{"members":[]}"""
                     request.method == "GET" && path == "/teams/aaaaaaaaaaaaaaaaaaaaaaaa/favorites" -> """{"entries":[],"revision":0}"""
                     draftNavigation && request.method == "GET" && path == "/agent/conversations" && request.url.queryParameter("teamId") == "aaaaaaaaaaaaaaaaaaaaaaaa" -> """{"conversations":[{"sessionId":"draft-one","teamId":"aaaaaaaaaaaaaaaaaaaaaaaa","title":"Draft chat one","isOwner":true},{"sessionId":"draft-two","teamId":"aaaaaaaaaaaaaaaaaaaaaaaa","title":"Draft chat two","isOwner":true}]}"""
@@ -187,6 +187,7 @@ class AccountParityFixtureDeviceTest {
                     request.method == "GET" && path.endsWith("/resources") -> """{"resources":[]}"""
                     request.method == "GET" && path.endsWith("/file-transfers/downloads") -> """{"groups":[]}"""
                     request.method == "GET" && path == "/agent/conversations" -> """{"conversations":[]}"""
+                    request.method == "GET" && path == "/agent/channels/mentions" -> """{"mentions":[]}"""
                     request.method == "GET" && path == "/agent/plans" -> """{"plans":[]}"""
                     // The onboarding check Home makes for a teamless account, when a run leaves its entry on.
                     request.method == "GET" && path == "/invitations" -> """{"invitations":[]}"""
@@ -311,6 +312,35 @@ class AccountParityFixtureDeviceTest {
         .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString(value)) }
     private fun submits() = count("POST", "/auth/account-deletion")
 
+    /** Android restarts the screen in the picked language; Account, opened from Home, stays on its Language page. */
+    @Test fun pickingALanguageSwitchesTheAppAndSystemPutsItBack() {
+        val locales = app.getSystemService(android.app.LocaleManager::class.java)
+        val before = locales.applicationLocales
+        try {
+            awaitText(app.getString(R.string.profile_consent_title))
+            tap(app.getString(R.string.profile_consent_agree))
+            compose.waitUntil(8_000) { compose.onAllNodesWithContentDescription(app.getString(R.string.home_toolbar_account)).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty() }
+            compose.onNodeWithContentDescription(app.getString(R.string.home_toolbar_account)).performClick()
+            awaitText("Signed-in devices")
+            tap("Language")
+            awaitText("Español")
+            compose.onNodeWithTag("account-language-system").assertIsSelected()
+            screenshot("language")
+            tap("繁體中文")
+            awaitText("跟隨系統")
+            compose.onNodeWithTag("language-title").assertTextEquals("語言")
+            compose.onNodeWithTag("account-language-zh-Hant").assertIsSelected()
+            assertEquals("zh-TW", locales.applicationLocales.toLanguageTags())
+            screenshot("language-zh-TW")
+            compose.onNodeWithTag("account-language-system").performScrollTo().performClick()
+            awaitText("System")
+            compose.onNodeWithTag("account-language-system").assertIsSelected()
+            assertTrue(locales.applicationLocales.isEmpty)
+            assertEquals("Switching the language signed out", 0, count("POST", "/auth/logout"))
+        } finally {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync { locales.applicationLocales = before }
+        }
+    }
     @Test fun rejectedSavedTokenClearsDraftsBeforeAnIdentityWasRestored() {
         verifyUnauthenticatedRestoreClearsDrafts(rejectToken = true)
     }
@@ -711,6 +741,9 @@ class AccountParityFixtureDeviceTest {
         compose.onNodeWithText("Agree and continue").assertDoesNotExist()
         assertEquals("Failed consent read initialized teams", 0, count("GET", "/teams"))
         tap("Manage my account")
+        awaitText("Signed-in devices")
+        // A system overlay change can relaunch the activity at any moment, and the sheet must stay open.
+        compose.activityRule.scenario.recreate()
         awaitText("Signed-in devices")
         assertNotNull("Consent error removed authenticated account access", app.authSession.user)
         closeAccount()

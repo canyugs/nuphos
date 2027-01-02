@@ -1,32 +1,15 @@
 import { Button as BaseButton } from '@base-ui/react/button'
 import { LayoutDashboard, PinOff } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 
-import { api } from '../../../api'
-import { isNotFound } from '../../../api/errors'
-import { PanelOutputView } from '../../../dashboards/PanelOutputView'
 import { t } from '../../../i18n'
 
-import { nextRead, panelCardBody } from './homePanelState'
+import { PanelOutputView } from './PanelOutputView'
 
-import type { EmptyReason, PanelRead } from './homePanelState'
-import type { HomePanel } from './homeWidgetSettings'
-
-const REFRESH_MS = 60_000
+import type { EmptyReason, PanelCardBody } from './homePanelState'
 
 const LINK_CLASS =
   'text-secondary underline-offset-2 hover:text-main hover:underline focus-visible:outline focus-visible:outline-1'
-
-function readPin(teamId: string, dashboardId: string, panelId: string): Promise<PanelRead> {
-  return api.dashboardsGet(teamId, dashboardId).then(
-    (detail) => ({
-      status: 'ok',
-      dashboardName: detail.dashboard.name,
-      panel: detail.panels.find((p) => p.id === panelId) ?? null,
-    }),
-    (err: unknown) => ({ status: isNotFound(err) ? 'not_found' : 'error' }),
-  )
-}
 
 const EMPTY_TEXT: Record<EmptyReason, () => string> = {
   running: () => t('Running…'),
@@ -36,53 +19,35 @@ const EMPTY_TEXT: Record<EmptyReason, () => string> = {
 }
 
 /**
- * A dashboard panel pinned to the home page. It shows the panel's last stored
- * result and never runs the script: refreshing stays the dashboard's job, so
- * opening home costs a read, not a run on the team's runtime. A panel whose
- * dashboard says it was deleted reports `onGone` instead of taking up a card.
+ * A card pinned from somewhere else: its title and where it came from, then the
+ * last stored result. A pin whose source was deleted reports `onGone` instead
+ * of taking up a card.
  */
-export function DashboardPanelCard({
-  teamId,
-  pin,
+export function PinCard({
+  body,
+  title,
+  source,
+  openLabel,
+  openTitle,
+  onOpen,
   onUnpin,
   onGone,
-  onOpenNuphosLink,
 }: {
-  teamId: string
-  pin: HomePanel
-  onOpenNuphosLink?: (href: string) => boolean
+  body: PanelCardBody
+  title: string
+  source: string
+  openLabel: string
+  openTitle: string
+  onOpen: () => void
   onUnpin: () => void
   onGone: () => void
 }) {
-  const [read, setRead] = useState<PanelRead | null>(null)
-
-  useEffect(() => {
-    let alive = true
-    const update = (next: PanelRead) => alive && setRead((prev) => nextRead(prev, next))
-    const refresh = () => void readPin(teamId, pin.dashboardId, pin.panelId).then(update)
-
-    refresh()
-    const timer = setInterval(refresh, REFRESH_MS)
-
-    return () => {
-      alive = false
-      clearInterval(timer)
-    }
-  }, [teamId, pin.dashboardId, pin.panelId])
-
-  const body = panelCardBody(read)
   const gone = body.kind === 'gone'
 
   useEffect(() => {
     if (gone) onGone()
   }, [gone, onGone])
 
-  const panel = read?.status === 'ok' ? read.panel : null
-  const dashboardName = read?.status === 'ok' ? read.dashboardName : ''
-  const openDashboard = () =>
-    onOpenNuphosLink?.(
-      `/teams/${encodeURIComponent(teamId)}/dashboards/${encodeURIComponent(pin.dashboardId)}`,
-    )
   let content = <div className="h-24 rounded-md bg-state-selected animate-pulse" />
 
   if (body.kind === 'output') {
@@ -94,8 +59,8 @@ export function DashboardPanelCard({
           {body.kind === 'empty' ? EMPTY_TEXT[body.reason]() : t('Could not load this panel')}
         </span>
         {body.kind === 'empty' && (
-          <BaseButton onClick={openDashboard} className={LINK_CLASS}>
-            {t('Open dashboard')}
+          <BaseButton onClick={onOpen} className={LINK_CLASS}>
+            {openLabel}
           </BaseButton>
         )}
       </div>
@@ -107,13 +72,13 @@ export function DashboardPanelCard({
       <div className="group home-card-drag cursor-grab active:cursor-grabbing mb-2 flex items-center gap-1.5 px-1 text-[12px] text-secondary">
         <LayoutDashboard className="h-3.5 w-3.5 flex-shrink-0" strokeWidth={1.8} />
         <BaseButton
-          onClick={openDashboard}
-          title={t('Open dashboard in dock')}
+          onClick={onOpen}
+          title={openTitle}
           className="min-w-0 truncate text-left hover:text-main focus-visible:outline focus-visible:outline-1"
         >
-          {panel?.title ?? t('Dashboard panel')}
+          {title}
         </BaseButton>
-        {dashboardName && <span className="truncate text-tertiary">· {dashboardName}</span>}
+        {source && <span className="truncate text-tertiary">· {source}</span>}
         <BaseButton
           onClick={onUnpin}
           aria-label={t('Unpin from home')}

@@ -15,12 +15,14 @@ The sidebar on the left has three tabs:
   [Group Chats](/concepts#group-chat) you're in. A Bot is a teammate that
   remembers your work.
 - **Tasks** lists your [Tasks](/concepts#task). A Task is a one-off job you
-  hand to an AI tool like Claude Code or Codex. Click **New task** to start one.
+  hand to an AI tool like Claude Code or Codex. Click **+** → **New task** to start one.
 - **Inbox** collects everything that needs your answer. See [Inbox](#inbox)
   below.
 
-Click **New** to create a **New Bot** or a **New Group Chat**. Your avatar at
-the bottom of the sidebar opens a menu where you switch teams. The
+The **+** at the top of the sidebar creates a **New Bot** or a **New Group Chat** on
+the **Bots** tab, and a **New task** or project on the **Tasks** tab. Your avatar at
+the bottom of the sidebar opens a menu where you switch teams, open **Stats**, or
+**Hide sidebar**. The
 **Connectors** button at the bottom lets your Bots reach your tools.
 
 <Frame caption="The desktop sidebar with Bots list, navigation tabs, and Connectors.">
@@ -105,6 +107,9 @@ while Nuphos is open on it.
   in isolation on Desktop, iOS and Android: it keeps no data between visits and
   makes no network requests of its own, apart from scripts, styles and fonts
   from a few public CDNs. A link in it opens in your browser when you tap it.
+  A Bot can also attach an artifact to a message in a chat, so a report opens
+  from a card under that message on Desktop, iOS and Android. This does not work
+  in Slack or Telegram chats, or in teams with end-to-end encryption.
 - **Mermaid diagrams.** Fenced `mermaid` blocks render inline without trapping
   chat scrolling. Select a diagram or its expand icon to inspect it fullscreen
   with pan, zoom buttons and **⌘+** / **⌘−** / **⌘0** (**Ctrl+** / **Ctrl−** /
@@ -113,22 +118,17 @@ while Nuphos is open on it.
   and your Bot both use. Closing its tab ends the shell. For short commands, see
   [local command execution](/agent/local-commands).
 
-## Dashboards and designs
+## Designs and Boards
 
-- **Dashboards.** A team's **Dashboards** page holds panels a Bot builds from
-  your connected accounts. You'll find it under **Stats** → **Custom boards**.
-  Each panel's menu has **Ask in a task**, which starts a chat about that panel.
-  It is not the same as **Boards**; see [Boards](/use/boards).
 - **Designs.** A team's **Designs** page is a canvas of live HTML screens for
   desktop, tablet or phone. Ask a Bot to "design a booking flow" and it builds
   the screens while you watch. Press **Play** to click through the flow. Edits
   from you, teammates and Bots appear within seconds.
 - **Boards.** A [Board](/use/boards) is a small shared page, such as a checklist or tracker,
-  that a Bot builds for your team. The page saves its entries for the whole
-  team, and changes from teammates and Bots appear while it is open. Open
-  **Boards** from the button at the top of the team's sidebar. Everyone on the
-  team can view Boards. Administrators and Editors can also change entries,
-  rename, move and delete Boards, and manage the folders that group them. To
+  that a Bot builds for your team. The page saves its entries, and changes from teammates and Bots appear while it is open. Open
+  **Boards** from the button at the top of the team's sidebar.
+  A Board is shared with the whole team unless the member who holds it narrows that.
+  See [Who can see and edit](/use/boards#who-can-see-and-edit). To
   keep a one-page HTML app from the side panel, choose **Save to Boards**.
 
 ## Keyboard shortcuts

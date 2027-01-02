@@ -1,14 +1,14 @@
 import clsx from 'clsx'
 
 import { t } from '../../i18n'
+import { signedOutHere } from '../../lib/agentName'
 
 import { clock, deskReadings } from './boxMetricsPresentation'
-import { NewAgentMenu, RuntimesMenu } from './BoxParts'
+import { AddAccountButton, RuntimesMenu } from './BoxParts'
 
 import './BoxDeskInfo.css'
 
 import type { AgentDevice } from '../../api'
-import type { LocalAgentProvider } from '../../api/device-types'
 import type { RuntimeInstance } from '../../types/runtime'
 import type { MetricsStatus } from './boxMetricsPresentation'
 
@@ -66,7 +66,6 @@ export function DeskAgents({
   away,
   dim,
   busy,
-  here,
   onSelect,
   onAdd,
   canAdd,
@@ -79,24 +78,25 @@ export function DeskAgents({
   away: boolean
   dim: boolean
   busy: boolean
-  /** This is the computer the app runs on. */
-  here: boolean
   onSelect: (runtimeId: string) => void
-  onAdd: (provider: LocalAgentProvider) => void
-  /** Whether + shows: on a running machine; without it and without agents the row stays empty. */
+  onAdd: () => void
+  /** Whether Add account shows: on a running machine; without it and without agents the row stays empty. */
   canAdd: boolean
 }) {
   if (away) return null
   if (starting) return <p className="desk-note">{t('Starting runtimes…')}</p>
-  if (agents.length === 0 && (dim || !canAdd)) return null
+  // Add account still has the signed-out ones, to sign in again.
+  const listed = agents.filter((agent) => !signedOutHere(agent))
+
+  if (listed.length === 0 && (dim || !canAdd)) return null
   const plus = !dim && canAdd
 
   return (
     <ul className={clsx('desk-agents', dim && 'opacity-50')}>
-      {agents.length > 0 && (
+      {listed.length > 0 && (
         <li className="min-w-0">
           <RuntimesMenu
-            agents={agents}
+            agents={listed}
             computer={device.label}
             running={!dim}
             onSelect={onSelect}
@@ -105,7 +105,7 @@ export function DeskAgents({
       )}
       {plus && (
         <li className="shrink-0">
-          <NewAgentMenu device={device} agents={agents} busy={busy} here={here} onAdd={onAdd} />
+          <AddAccountButton computer={device.label} busy={busy} onClick={onAdd} />
         </li>
       )}
     </ul>

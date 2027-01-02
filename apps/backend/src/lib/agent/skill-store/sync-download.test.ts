@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterAll, expect, spyOn, test } from 'bun:test'
 
 import * as store from './skills-s3'
-import { getScopeCacheDir, syncScope } from './sync'
+import { readScopeCache, syncScope } from './sync'
 
 import type { SkillsS3Client } from './skills-s3'
 
@@ -63,9 +63,9 @@ test('a cold cache is filled with bounded parallel fetches, once per scope', asy
   expect(peak).toBeGreaterThan(1)
   expect(peak).toBeLessThanOrEqual(16)
   expect(results.map((result) => result.downloaded)).toEqual([40, 40, 40])
-  expect(await fs.readFile(path.join(getScopeCacheDir(scope), 'skills/s39/SKILL.md'), 'utf8')).toBe(
-    '# skill',
-  )
+  expect(
+    await fs.readFile(path.join((await readScopeCache(scope)).dir, 'skills/s39/SKILL.md'), 'utf8'),
+  ).toBe('# skill')
 
   // Once it has settled, the next request lists again and fetches nothing unchanged.
   expect((await syncScope(scope)).downloaded).toBe(0)
@@ -85,3 +85,35 @@ test('a failed download stops the sync before it answers', async () => {
   expect(fetched).toBeLessThanOrEqual(16)
   failing = undefined
 })
+
+test('a sync past its deadline is abandoned and logged, and the next one starts afresh', async () => {
+  const stuck = `${scope}-stuck`
+  const deadline = new AbortController()
+  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal)
+  const warn = spyOn(console, 'warn').mockImplementation(() => {})
+  const list = spyOn(fake, 'listUnderPrefix').mockImplementationOnce(
+    (_prefix, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('aborted')))
+      }),
+  )
+
+  try {
+    const first = syncScope(stuck).catch((error: unknown) => (error as Error).message)
+
+    // Past the time a request waits: the log must not depend on the sync ending.
+    await sleep(3_100)
+    expect(warn.mock.calls).toEqual([[`[skills] sync of ${stuck} still running after 3000ms`]])
+
+    deadline.abort()
+    expect(await first).toBe('aborted')
+    expect(String(warn.mock.calls[1])).toContain(`[skills] sync of ${stuck} failed after `)
+
+    expect((await syncScope(stuck)).downloaded).toBe(objects.length)
+    expect(list).toHaveBeenCalledTimes(2)
+  } finally {
+    timeout.mockRestore()
+    warn.mockRestore()
+    list.mockRestore()
+  }
+}, 10_000)

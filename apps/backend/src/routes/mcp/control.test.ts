@@ -36,6 +36,8 @@ let active: { streamId: string } | null
 let frames: Record<string, { id: string; frame: string }[]>
 // A self-hosted compose stack runs without Redis: runs live in this process only.
 let redisOn: boolean
+// Redis is on, but the read of a stream failed.
+let framesUnreadable: boolean
 
 useArchiveCleanup({ cleanUpArchived: async () => {} })
 useIdentity({ getTeamMembership: async () => (member ? { role: 'MEMBER' } : null) })
@@ -68,6 +70,24 @@ useRuntimeCatalog({
       local: { deviceLabel: 'Laptop', online: false },
       createdAt: '',
     } as never,
+    {
+      id: 'signed-out',
+      provider: 'codex',
+      label: 'Signed out',
+      status: 'active',
+      kind: 'local',
+      local: { deviceLabel: 'Laptop', online: true, signedIn: false },
+      createdAt: '',
+    } as never,
+    {
+      id: 'unknown',
+      provider: 'grok',
+      label: 'Unknown sign-in',
+      status: 'active',
+      kind: 'local',
+      local: { deviceLabel: 'Laptop', online: true, signedIn: null },
+      createdAt: '',
+    } as never,
   ],
 })
 useRunCancel({
@@ -89,8 +109,8 @@ usePendingMessages({
 })
 useAgentRunStore({
   getActiveAgentRunForSession: async () => (redisOn ? active : null),
-  readAgentRunFramesAfter: async (_owner, streamId, after, count) => {
-    if (!redisOn) return null
+  readAgentRunFramesAfter: async (_owner, _session, streamId, after, count) => {
+    if (!redisOn || framesUnreadable) return null
     const all = frames[streamId] ?? []
     const from = after === '-' ? 0 : all.findIndex((entry) => entry.id === after) + 1
 
@@ -131,11 +151,12 @@ beforeEach(() => {
   active = null
   frames = {}
   redisOn = true
+  framesUnreadable = false
   agentRuns.clear()
 })
 
 describe('nuphos_list_runtimes', () => {
-  test('lists the agents of a team the caller belongs to, with availability', async () => {
+  test('lists the agents of a team the caller belongs to, with availability, but none signed out', async () => {
     const result = await nuphosListRuntimes({ team_id: 't1' }, ctx)
 
     expect(body(result).runtimes).toEqual([
@@ -152,6 +173,14 @@ describe('nuphos_list_runtimes', () => {
         agent: 'claude-code',
         kind: 'local',
         available: false,
+        computer: 'Laptop',
+      },
+      {
+        runtime_id: 'unknown',
+        label: 'Unknown sign-in',
+        agent: 'grok',
+        kind: 'local',
+        available: true,
         computer: 'Laptop',
       },
     ])
@@ -370,6 +399,22 @@ describe('nuphos_events', () => {
       turn_ended: true,
       cursor: 'st1/3',
     })
+  })
+
+  test('a run this process holds for another conversation is not read', async () => {
+    framesUnreadable = true
+    active = { streamId: 'st1' }
+    agentRuns.set('k', {
+      key: 'k',
+      userId: ME,
+      sessionId: 's2',
+      streamId: 'st1',
+      done: false,
+      createdAt: Date.now(),
+      frames: [frame({ type: 'text-delta', id: 't', delta: 'Hi' })],
+    } as never)
+
+    expect(body(await nuphosEvents({ session_id: 's1' }, ctx))).toMatchObject({ events: [] })
   })
 
   test('with nothing running there is nothing to read', async () => {

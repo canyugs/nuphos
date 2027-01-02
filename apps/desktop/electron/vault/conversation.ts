@@ -3,10 +3,11 @@
 // A conversation's text is bound to its team and session, as computers seal agent replies: it
 // opens in no other team or conversation, though nothing stops reordering within one.
 
-import { redactTokenShapesSync } from '../../../backend/src/lib/secrets/scan-sync.ts'
-import { signedIn } from '../account-request.ts'
+import path from 'node:path'
+
 import { call } from '../atlas/client.ts'
 import { atlasErrorInfo } from '../atlas/error.ts'
+import { DESKTOP_CONFIG_PATH } from '../cli-config-path.ts'
 import { openNamesWith } from '../conditional-get.ts'
 
 import {
@@ -19,61 +20,69 @@ import {
   sealField,
   sealName,
 } from './envelope.ts'
-import { teamKeys } from './team.ts'
-import { answered, given } from './turn-seal.ts'
+import { sealedCall } from './computer-call.ts'
+import { keysFor } from './held-keys.ts'
+import { notes } from './sealed-teams.ts'
+import { sealMessage } from './turn-seal.ts'
 
 import type { Place } from './envelope.ts'
-import type { Seal } from './turn-seal.ts'
+import type { Fields, Seal } from './turn-seal.ts'
 
 const place = (teamId: string, sessionId: string, key?: string): Place =>
   key === 'title'
     ? { teamId, kind: 'title', recordId: sessionId, field: 'title' }
     : { teamId, kind: 'message', recordId: sessionId, field: 'text' }
 
-// Teams known to encrypt: turning it on is one way, so that answer is kept.
+// Teams known to encrypt: turning it on is one way, so that is kept, also for the next start.
 const encrypted = new Set<string>()
-const keys = new Map<string, Promise<Map<number, Buffer>>>()
-const watched = new WeakSet<AbortSignal>()
+const kept = notes(path.join(path.dirname(DESKTOP_CONFIG_PATH), 'encrypted-teams'))
 
-function load(teamId: string) {
-  const loading = teamKeys(teamId)
-
-  keys.set(teamId, loading)
-  loading.catch(() => {
-    if (keys.get(teamId) === loading) keys.delete(teamId)
-  })
-
-  return loading
-}
-
-/** The team key's versions, kept until a sign-out or account switch; a newer version refetches once. */
-export async function keysFor(teamId: string, version?: number) {
-  const { signal } = await signedIn()
-
-  if (!watched.has(signal)) {
-    watched.add(signal)
-    signal.addEventListener('abort', () => keys.clear(), { once: true })
+/** Whether this app knows that `teamId` encrypts; without one, whether any team does. */
+export function encrypts(teamId?: string): boolean {
+  if (teamId ? encrypted.has(teamId) : encrypted.size) return true
+  try {
+    return teamId ? kept.has(teamId) : kept.all().length > 0
+  } catch {
+    // The folder also holds this device's own key, so no text could be sealed without it.
+    return false
   }
-  const held = await (keys.get(teamId) ?? load(teamId))
-
-  return version === undefined || held.has(version) ? held : load(teamId)
 }
 
-async function sealsIn(teamId: string): Promise<boolean> {
-  if (encrypted.has(teamId)) return true
+/** Whether a team encrypts by what the backend just gave of it, which is kept when it does. */
+export function learn(team: { id: string; encryption?: { state: string } }): boolean {
+  if ((team.encryption?.state ?? 'off') === 'off') return false
+  const known = encrypted.has(team.id)
+
+  encrypted.add(team.id)
+  try {
+    kept.add(team.id)
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException
+
+    // Kept the next time this team is read. By its code alone: its text holds a local path.
+    if (!known) console.warn('[vault] an encrypted team could not be kept:', code)
+  }
+
+  return true
+}
+
+/** Whether the team encrypts its conversations. */
+export async function sealsIn(teamId: string): Promise<boolean> {
+  if (encrypts(teamId)) return true
   const team = await call<{ encryption?: { state: string } }>(
     'GET',
     `/teams/${encodeURIComponent(teamId)}`,
   )
 
-  if ((team.encryption?.state ?? 'off') === 'off') return false
-  encrypted.add(teamId)
-
-  return true
+  return learn({ id: teamId, encryption: team.encryption })
 }
 
 /** The team's newest key, if the team encrypts; without the team key it throws. */
 async function sealingKey(teamId: string | undefined) {
+  if (!teamId && encrypts())
+    throw new Error(
+      'Nuphos could not tell which team this belongs to. Open the team and try again.',
+    )
   if (!teamId || !(await sealsIn(teamId))) return undefined
   const held = await keysFor(teamId)
   const version = Math.max(...held.keys())
@@ -84,7 +93,7 @@ async function sealingKey(teamId: string | undefined) {
   return { teamId, version, key }
 }
 
-/** The turn's text and its tools' answers sealed, if the team encrypts; without the team key it throws, sending nothing. */
+/** The turn's text and what its tools were given and answered sealed, if the team encrypts; without the team key it throws, sending nothing. */
 export async function sealMessages(
   teamId: string | undefined,
   sessionId: string,
@@ -95,19 +104,8 @@ export async function sealMessages(
   if (!sealing) return messages
   const seal: Seal = (text, field) =>
     sealField(sealing.key, sealing.version, place(sealing.teamId, sessionId, field), text)
-  // An agent may print a key by mistake; what a person wrote reaches the agent as they wrote it.
-  const redacted: Seal = (text, field) => seal(redactTokenShapesSync(text), field)
 
-  return messages.map((message) => {
-    const { parts, role } = message as { parts?: unknown[]; role?: unknown }
-
-    if (!Array.isArray(parts)) return message
-
-    return {
-      ...(message as object),
-      parts: parts.map((part) => sealPart(part, role === 'assistant' ? redacted : seal)),
-    }
-  })
+  return messages.map((message) => sealMessage(message as Fields, seal))
 }
 
 /** A conversation's title or a Bot's name, sealed if the team encrypts. */
@@ -115,6 +113,22 @@ export async function sealTitle(teamId: string | undefined, title: string) {
   const sealing = title ? await sealingKey(teamId) : undefined
 
   return sealing ? sealName(sealing.key, sealing.version, sealing.teamId, title) : title
+}
+
+/** Settings for one of a computer's agents, or its sign-in's answer, sealed if the team encrypts. */
+export async function sealSettings<T extends object>(
+  teamId: string,
+  deviceId: string,
+  request: 'setCustomProvider' | 'checkCustomProvider' | 'setCustomAgent' | 'answerSignIn',
+  agent: string,
+  value: T,
+): Promise<T | { sealed: string }> {
+  const sealing = await sealingKey(teamId)
+
+  if (!sealing) return value
+  const bound = { ...sealing, conversationId: deviceId }
+
+  return { sealed: sealedCall(bound, deviceId, request, { agent, value }) }
 }
 
 /** A transcript upload sealed as turns are. A title this device could not open is not sent back. */
@@ -128,41 +142,6 @@ export async function sealTranscript<M>(
   const title = transcript.title.startsWith(UNREADABLE) ? '' : transcript.title.slice(0, 120)
 
   return { title: await sealTitle(teamId, title), messages }
-}
-
-/** The field that holds a part's own words, by its type. */
-const WORDS = new Map<unknown, string>([
-  ['text', 'text'],
-  ['reasoning', 'text'],
-  ['memory-ingest', 'text'],
-  ['turn-interrupted', 'message'],
-  ['local-file', 'path'],
-])
-
-/**
- * A part's conversation text sealed: its own, a steer's the transcript keeps, or what a tool
- * was given and answered, as the computer that ran the tool sealed it. What a memory says is left
- * out: the server keeps that itself.
- */
-function sealPart(sent: unknown, seal: Seal) {
-  const { memories: _memories, labels: _labels, ...part } = sent as Record<string, unknown>
-  const { type, input, output, errorText } = part
-  const data = part.data as { text?: unknown } | undefined
-  const field = WORDS.get(type)
-  const words = field && part[field]
-
-  if (field && typeof words === 'string') return { ...part, [field]: seal(words, 'text') }
-  if (type === 'data-steering' && typeof data?.text === 'string')
-    return { ...part, data: { ...data, text: seal(data.text, 'text') } }
-  if (input !== undefined || output !== undefined || errorText !== undefined)
-    return {
-      ...part,
-      ...(input !== undefined && { input: given(input, seal) }),
-      ...(output !== undefined && { output: answered(output, seal) }),
-      ...(errorText !== undefined && { errorText: answered(errorText, seal) }),
-    }
-
-  return part
 }
 
 /** Steering text, sealed as the turn's messages are. */
@@ -210,11 +189,20 @@ function reason(error: unknown, otherwise: string): string {
 
 /**
  * Every sealed string in `value` opened for this conversation; a `title` opens as its title. One
- * that cannot open reads as why, never as ciphertext; legacy plaintext passes through.
+ * that cannot open reads as why, never as ciphertext, and is added to `failed` as it came; legacy
+ * plaintext passes through.
  */
-export function openConversation<T>(teamId: string | undefined, sessionId: string, value: T) {
-  return openPlaces(teamId, value, (key, chatId) =>
-    chatId ? place(teamId ?? '', chatId) : place(teamId ?? '', sessionId, key),
+export function openConversation<T>(
+  teamId: string | undefined,
+  sessionId: string,
+  value: T,
+  failed?: Set<unknown>,
+) {
+  return openPlaces(
+    teamId,
+    value,
+    (key, chatId) => (chatId ? place(teamId ?? '', chatId) : place(teamId ?? '', sessionId, key)),
+    failed,
   )
 }
 
@@ -232,6 +220,7 @@ async function openPlaces<T>(
   teamId: string | undefined,
   value: T,
   from: (key?: string, chatId?: string) => Place | undefined,
+  failed?: Set<unknown>,
 ) {
   const versions = versionsIn(value)
 
@@ -253,12 +242,14 @@ async function openPlaces<T>(
     return key
   }
 
-  const opened = (at: Place, run: string) => {
+  const opened = (at: Place, run: string, text: string) => {
     try {
       return envelopes(run)
         .map((one) => openField(open, at, one))
         .join('')
     } catch (error) {
+      failed?.add(text)
+
       return `${UNREADABLE} ${reason(error, 'It was not sealed for this conversation.')}`
     }
   }
@@ -269,7 +260,7 @@ async function openPlaces<T>(
       (run, chatId) => {
         const at = from(key, chatId)
 
-        return at ? opened(at, run) : chatId ? `sealed-for:${chatId}:${run}` : run
+        return at ? opened(at, run, text) : chatId ? `sealed-for:${chatId}:${run}` : run
       },
       // A text without a quote holds no JSON, so a person reads the words as they were typed.
       text.includes('"'),

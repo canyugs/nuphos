@@ -83,9 +83,33 @@ function appClis(provider: LocalAgentProvider, home: string, env: NodeJS.Process
   return ['/opt/OpenCode/resources/opencode-cli']
 }
 
-/** The file under its own `node_modules` that a Windows `.cmd` shim runs, else the file itself.
- *  npm's shim has it directly below, pnpm's a few folders down, in its global store. */
-function shimRuns(file: string, entry: RegExp): string {
+/** The package's own shim behind `<VOLTA_HOME>\bin\<name>.cmd`, which only says `volta run`. */
+function voltaShim(file: string, shim: string): string | undefined {
+  if (!/^@echo off\s+volta run %~n0 %\*\s*$/iu.test(shim)) return undefined
+  const tools = path.join(path.dirname(file), '..', 'tools')
+  const name = path.basename(file, path.extname(file))
+
+  try {
+    const bin = JSON.parse(
+      readFileSync(path.join(tools, 'user', 'bins', `${name}.json`), 'utf8'),
+    ) as {
+      package: string
+    }
+
+    // Only a plain package name, so the path stays inside Volta's packages.
+    if (!/^(?:@[\w~-][\w.~-]*\/)?[\w~-][\w.~-]*$/u.test(bin.package)) return undefined
+
+    return path.join(tools, 'image', 'packages', ...bin.package.split('/'), `${name}.cmd`)
+  } catch {
+    return undefined
+  }
+}
+
+/** The file under `node_modules` that a Windows `.cmd` shim runs, else the file itself.
+ *  npm's shim has it directly below, pnpm's a few folders down, in its global store. Yarn's global
+ *  bin only calls a second shim in `node_modules\.bin`, which runs `..\<package>`, and Volta's
+ *  only starts Volta; only that one hop to another shim is followed. */
+function shimRuns(file: string, entry: RegExp, follow = true): string {
   if (path.extname(file).toLowerCase() !== '.cmd') return file
   let shim: string
 
@@ -94,10 +118,17 @@ function shimRuns(file: string, entry: RegExp): string {
   } catch {
     return file
   }
-  const relative = entry.exec(shim)?.[1]
-  const target = relative && path.join(path.dirname(file), ...relative.split('\\'))
+  const below = (relative?: string) =>
+    relative && path.join(path.dirname(file), ...relative.split('\\'))
+  const forwarded =
+    below(/^@"%~dp0\\([^"%]+\.cmd)"\s+%\*\s*$/iu.exec(shim)?.[1]) ?? voltaShim(file, shim)
+  const target = forwarded ?? below(entry.exec(shim)?.[1])
 
-  return target && executable(target) ? target : file
+  if (!target || !executable(target)) return file
+  if (!forwarded) return target
+  const runs = follow ? shimRuns(target, entry, false) : target
+
+  return runs === target ? file : runs
 }
 
 /**
@@ -108,7 +139,7 @@ function shimRuns(file: string, entry: RegExp): string {
  */
 export function npmShimTarget(file: string): string {
   // A shim around a Node script names `%dp0%\node.exe` too, which is not the CLI.
-  return shimRuns(file, /"%~?dp0%?\\((?:[^"%:]+\\)?node_modules\\[^"]+\.exe)"/iu)
+  return shimRuns(file, /"%~?dp0%?\\((?:(?:[^"%:]+\\)?node_modules|\.\.)\\[^"]+\.exe)"/iu)
 }
 
 /**
@@ -118,7 +149,7 @@ export function npmShimTarget(file: string): string {
 export function claudeCodeScript(file: string): string {
   return shimRuns(
     file,
-    /"%~?dp0%?\\((?:[^"%:]+\\)?node_modules\\@anthropic-ai\\claude-code\\cli\.js)"/iu,
+    /"%~?dp0%?\\((?:(?:[^"%:]+\\)?node_modules|\.\.)\\@anthropic-ai\\claude-code\\cli\.js)"/iu,
   )
 }
 

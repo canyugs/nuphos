@@ -77,6 +77,7 @@ class TeamBoardsFixtureDeviceTest {
             path == "teams/team-1/boards" -> boards()
             path == "teams/team-1/board-folders" -> folders()
             path.endsWith("/items") -> """{"items":[]}"""
+            path.endsWith("/runners") -> """{"runners":[]}"""
             path.endsWith("/pin") -> {
                 val id = path.split('/')[3]
                 """{"id":"$id","title":"Weekly Metrics"${if (method == "PUT") ""","pinnedAt":"2026-12-16T08:00:00Z"""" else ""}}"""
@@ -209,6 +210,55 @@ class TeamBoardsFixtureDeviceTest {
         assertTrue("b1" in opened)
     }
 
+    private fun sharedBoards() {
+        boards = { """{"boards":[
+            {"id":"b1","title":"Hiring Plan (can view)","access":"view"},
+            {"id":"b2","title":"My Private Notes (can edit)","access":"edit"},
+            {"id":"b3","title":"Weekly Metrics (legacy)"}]}""" }
+        folders = { """{"folders":[]}""" }
+    }
+
+    private fun canPin(id: String) = actions("boards.row.$id").isNotEmpty()
+
+    // The Board's own `access` decides, not the team role (#8023).
+    @Test fun anEditorCannotPinABoardSharedAsCanView() {
+        sharedBoards()
+        list(canEdit = true)
+        compose.onNodeWithTag("boards.row.b1").performTouchInput { longClick() }
+        compose.waitForIdle()
+        shot("access-view-menu")
+        assertTrue("A view-only Board offers Pin", !has("menu.pin") && !canPin("b1"))
+        assertTrue(canPin("b2"))
+        assertTrue(canPin("b3"))
+    }
+
+    @Test fun aViewerCanPinABoardWithEditAccessAndNotALegacyOne() {
+        sharedBoards()
+        list(canEdit = false)
+        assertTrue(!canPin("b1"))
+        assertTrue(!canPin("b3"))
+        compose.onNodeWithTag("boards.row.b2").performTouchInput { longClick() }
+        compose.waitForIdle()
+        shot("access-edit-menu")
+        assertTrue("A Board with edit access offers no Pin", has("menu.pin") && canPin("b2"))
+    }
+
+    private fun refreshStartsRunners(access: String, canEdit: Boolean): Boolean {
+        board = { """{"id":"b1","title":"Q4 Release Readiness","html":"<h1>Ready</h1>","access":"$access"}""" }
+        render { TeamBoardScreen(store, "b1", wide = false, canEdit = canEdit, onBack = {}) }
+        waitTag("boards.webview")
+        compose.onNodeWithTag("boards.reload").assertIsEnabled().performClick()
+        compose.waitUntil(8_000) { calls.count { it == "GET teams/team-1/boards/b1" } == 2 }
+        return calls.any { "/runners" in it }
+    }
+
+    @Test fun refreshingAViewOnlyBoardStartsNoRunners() = assertTrue(!refreshStartsRunners("view", canEdit = true))
+
+    // Running a script takes a team write role on top of `edit`.
+    @Test fun aViewersRefreshOfABoardTheyHoldStartsNoRunners() = assertTrue(!refreshStartsRunners("edit", canEdit = false))
+
+    @Test fun anEditorsRefreshOfABoardWithEditAccessStartsItsRunners() = assertTrue(refreshStartsRunners("edit", canEdit = true))
+
     @Test fun theFirstAndLastRowsRestBetweenHomesBars() {
         boards = { (0 until 30).joinToString(",", "{\"boards\":[", "]}") { """{"id":"m$it","title":"Board $it"}""" } }
         folders = { """{"folders":[]}""" }
@@ -297,7 +347,7 @@ class TeamBoardsFixtureDeviceTest {
 
     @Test fun aBoardOpensReloadsAndGoesBack() {
         var back = 0
-        render { TeamBoardScreen(store, "b1", wide = false, onBack = { back++ }) }
+        render { TeamBoardScreen(store, "b1", wide = false, canEdit = false, onBack = { back++ }) }
         waitTag("boards.webview")
         compose.onNodeWithText("Q4 Release Readiness").assertIsDisplayed()
         compose.waitUntil(8_000) { calls.count { it.endsWith("/items") } == 1 }
@@ -311,7 +361,7 @@ class TeamBoardsFixtureDeviceTest {
     /** Opens a Board that shows [html] and waits until the element [id] is in its page. */
     private fun openPage(html: String, id: String): WebView {
         board = { JSONObject().put("id", "b1").put("title", "Q4 Release Readiness").put("html", html).toString() }
-        render { TeamBoardScreen(store, "b1", wide = false, onBack = {}) }
+        render { TeamBoardScreen(store, "b1", wide = false, canEdit = false, onBack = {}) }
         waitTag("boards.webview")
         val web = webView()
         compose.waitUntil(15_000) { eval(web, "document.getElementById('$id')!==null&&document.readyState==='complete'") == "true" }
@@ -357,12 +407,14 @@ class TeamBoardsFixtureDeviceTest {
     @Test fun aBoardThatCannotBeReadOffersARetryAndADeletedOneDoesNot() {
         val answer = board
         board = { offline() }
-        render { TeamBoardScreen(store, "b1", wide = false, onBack = {}) }
+        render { TeamBoardScreen(store, "b1", wide = false, canEdit = true, onBack = {}) }
         waitTag("boards.detail.error")
         shot("board-error")
         board = answer
         compose.onNodeWithTag("boards.detail.retry").performClick()
         waitTag("boards.webview")
+        // "Try again" only reads, also for an editor.
+        assertTrue(calls.none { "/runners" in it })
         board = { refused(404, "board_not_found") }
         compose.onNodeWithTag("boards.reload").performClick()
         waitTag("boards.detail.error")
@@ -373,17 +425,17 @@ class TeamBoardsFixtureDeviceTest {
     @Test fun tappingTheTitleScrollsALongBoardBackToItsTop() {
         val sections = (1..60).joinToString("") { "<p style='margin:0;padding:24px 16px'>Section $it</p>" }
         board = { """{"id":"b1","title":"Q4 Release Readiness","html":"<h1>Ready</h1>$sections"}""" }
-        render { TeamBoardScreen(store, "b1", wide = false, onBack = {}) }
+        render { TeamBoardScreen(store, "b1", wide = false, canEdit = false, onBack = {}) }
         waitTag("boards.webview")
         val web = webView()
         fun state() = compose.runOnUiThread {
             "scrollY=${web.scrollY} height=${web.height} contentHeight=${web.contentHeight} canScrollDown=${web.canScrollVertically(1)}"
         }
-        // The page is scrolled once it is laid out taller than the view, and asked again only while it has not moved.
+        // Ask once, when the page is laid out taller than the view: each pageDown restarts the smooth scroll, so
+        // asking again before it has moved can hold the page at its top.
         runCatching { compose.waitUntil(15_000) { compose.runOnUiThread { web.canScrollVertically(1) } } }
-        runCatching {
-            compose.waitUntil(15_000) { compose.runOnUiThread { if (web.scrollY == 0) web.pageDown(true); web.scrollY > web.height } }
-        }
+        compose.runOnUiThread { web.pageDown(true) }
+        runCatching { compose.waitUntil(15_000) { compose.runOnUiThread { web.scrollY > web.height } } }
         assertTrue("The Board scrolled well away from its top (${state()})", compose.runOnUiThread { web.scrollY > web.height })
         val bottom = compose.runOnUiThread { web.scrollY }
         val title = compose.onNodeWithText("Q4 Release Readiness")

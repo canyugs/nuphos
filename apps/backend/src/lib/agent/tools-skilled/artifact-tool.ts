@@ -2,6 +2,8 @@ import { tool } from 'ai'
 import { z } from 'zod'
 
 import { artifactBoardId } from '@/lib/agent/board-artifact-source'
+import { titleOf } from '@/lib/agent/title-schema'
+import { titleRefused } from '@/lib/team-encryption'
 
 import { labelField } from './labeling'
 
@@ -11,7 +13,7 @@ export const ARTIFACT_KINDS = ['html', 'markdown', 'svg', 'code'] as const
 export const ARTIFACT_MAX_CHARS = 250_000
 
 /** The chat the artifact is shown in. Without it no saved Board is looked up. */
-type ArtifactScope = { teamId: string; sessionId: string }
+type ArtifactScope = { teamId: string; sessionId: string; userId?: string }
 
 export function createArtifactTool(
   scope?: ArtifactScope,
@@ -26,6 +28,7 @@ export function createArtifactTool(
       'Use it when the content runs past about 15 lines and stands on its own. Do not use it for short ' +
       'answers, snippets the user reads once, or content that only makes sense next to the chat. ' +
       'Numeric charts belong to render_chart. ' +
+      'A channel does not see it until you pass it to channel_post in `artifacts`. ' +
       'To change an artifact, call this again with the same artifactId and the complete new content; ' +
       'each call adds a version. Do not paste the content into your reply as well. After the call, say ' +
       'in one or two sentences what it is or what changed. ' +
@@ -58,7 +61,9 @@ export function createArtifactTool(
           'Short kebab-case id, e.g. "q3-cost-report". Reuse it to publish a new version of an ' +
             'artifact shown earlier in this conversation; use a new id for a different artifact.',
         ),
-      title: z.string().trim().min(1).max(120).describe('Title shown on the card and the panel.'),
+      title: titleOf(120).describe(
+        'Title shown on the card and the panel, in at most 120 characters.',
+      ),
       kind: z
         .enum(ARTIFACT_KINDS)
         .describe(
@@ -79,6 +84,9 @@ export function createArtifactTool(
     // The card is drawn from the call's input. Echoing the content back would
     // spend the model's context on a copy it already wrote.
     execute: async ({ artifactId, title, kind, content }) => {
+      const refused = scope && (await titleRefused(scope.teamId, title))
+
+      if (refused) throw new Error(refused)
       const receipt = {
         artifactId,
         title,
@@ -87,9 +95,11 @@ export function createArtifactTool(
         shown: 'The artifact is open beside the chat.',
       }
       const boardId = scope
-        ? await findBoard(scope.teamId, { sessionId: scope.sessionId, artifactId }).catch(
-            () => null,
-          )
+        ? await findBoard(
+            scope.teamId,
+            { sessionId: scope.sessionId, artifactId },
+            scope.userId,
+          ).catch(() => null)
         : null
 
       if (!boardId) return receipt

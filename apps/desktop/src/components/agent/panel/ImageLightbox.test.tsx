@@ -238,6 +238,22 @@ test('outside the app, ⌘/Ctrl with = − 0 reach the viewer as keys and zoom t
   assert.equal(level(), '100%')
 })
 
+// A scrollbar in Fit would shrink the size Fit is measured from, and the image would flicker (#9666).
+test('the image scrolls only while zoomed in, never in Fit', async () => {
+  const { popup, key } = await open()
+  const overflow = () =>
+    popup
+      .querySelector('img')
+      ?.closest('.overscroll-contain')
+      ?.className.match(/overflow-\w+/)?.[0]
+
+  assert.equal(overflow(), 'overflow-hidden')
+  await key({ key: '+' })
+  assert.equal(overflow(), 'overflow-auto')
+  await key({ key: '0' })
+  assert.equal(overflow(), 'overflow-hidden')
+})
+
 test('the bar stays faded and inert while the image grows in, then comes alive', async () => {
   const { popup } = await open()
   const bar = popup.querySelector('[role="group"][aria-label="Viewer controls"]')?.parentElement
@@ -354,4 +370,21 @@ test('arrows at the image sides step through the group and wrap', async () => {
 test('a single image has no side arrows', async () => {
   await open({ images: images.slice(0, 1), index: 0 })
   assert.equal(dom.document.querySelectorAll('button[aria-hidden="true"]').length, 0)
+})
+
+test('focus rests on the dialog, so no focus ring can frame the whole image area', async () => {
+  const { popup } = await open()
+
+  await act(() => settle(20))
+  assert.ok(dom.document.activeElement === popup, 'focus rests on the dialog')
+  // Any focusable box that is not a control would take the app's inset ring at the viewer's size.
+  assert.equal(popup.querySelectorAll('[tabindex]:not([tabindex="-1"], button, span)').length, 0)
+})
+
+test('a video keeps the initial focus, so Space pauses it', async () => {
+  const video = { url: 'https://example.test/c.mp4', fileName: 'c.mp4', video: true }
+  const { popup } = await open({ images: [video], index: 0 })
+
+  await act(() => settle(20))
+  assert.ok(dom.document.activeElement === popup.querySelector('video'), 'focus is on the video')
 })

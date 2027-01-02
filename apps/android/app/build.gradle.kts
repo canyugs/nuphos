@@ -48,7 +48,7 @@ android {
 
     defaultConfig {
         applicationId = "ai.nuphos.android"
-        minSdk = 33
+        minSdk = 29
         targetSdk = 36
         versionCode = releaseVersionCode.toInt()
         versionName = releaseVersionName
@@ -201,7 +201,7 @@ abstract class BindRtcView @Inject constructor(private val exec: ExecOperations)
             environment("PATH", bin.path + File.pathSeparator + System.getenv("PATH"))
             environment("ANDROID_HOME", sdk.get())
             // -checklinkname=0: Pion's network interface listing links to a standard library internal.
-            commandLine(bin.resolve("gomobile").path, "bind", "-target=android", "-androidapi=33", "-javapkg=ai.nuphos.android",
+            commandLine(bin.resolve("gomobile").path, "bind", "-target=android", "-androidapi=29", "-javapkg=ai.nuphos.android",
                 "-trimpath", "-ldflags=-s -w -checklinkname=0", "-o", aar.get().asFile.path, ".")
         }
     }
@@ -297,10 +297,11 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
 
-// Coroutine tests replace Dispatchers.Main; isolate test classes from leaked global state.
+// Coroutine tests replace Dispatchers.Main; isolate test classes from leaked global state. Each
+// class has its own JVM, so several can run at once.
 tasks.withType<Test>().configureEach {
     forkEvery = 1
-    maxParallelForks = 1
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
     // Off a device, [ai.nuphos.android.model.Words] reads the English strings from here.
     systemProperty("nuphos.strings", file("src/main/res/values").absolutePath)
     systemProperty("nuphos.runtimeExecutables", runtimeExecutables.toString())

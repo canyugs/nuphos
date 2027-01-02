@@ -22,7 +22,7 @@ const LEAD = String.raw`(?:^|\n|[:>] )`
 const CAUSES: [Exclude<FailedReplyCause, 'other'>, RegExp][] = [
   [
     'context_too_long',
-    /context_length_exceeded|exceeds? the (?:model(?:['’]s)? )?context (?:limit|length|window)|maximum context length|prompt is too long|out of room in the model['’]s context window|total text input size exceeds|Conversation history too large to compact/iu,
+    /context_length_exceeded|exceeds? the (?:model(?:['’]s)? )?context (?:limit|length|window)|maximum context length|prompt is too long|out of room in the model['’]s context window|total text input size exceeds|too large to compact/iu,
   ],
   [
     'model_unavailable',
@@ -36,14 +36,14 @@ const CAUSES: [Exclude<FailedReplyCause, 'other'>, RegExp][] = [
   ['agent_cli_unstartable', /\bStandalone server exited before reporting readiness\b/u],
   [
     'provider_unreachable',
-    /\b(?:(?:Unable to connect to API \(|Cannot connect to API: )(?:EPROTO|ECONNRESET|ETIMEDOUT)|workspace routing discovery timed out)\b/u,
+    /\b(?:(?:Unable to connect to API \(|Cannot connect to API: )(?:EPROTO|ECONNREFUSED|ECONNRESET|ETIMEDOUT)|API Error: Connection refused\b[^\n]*\(ECONNREFUSED|workspace routing discovery timed out|DeepSeek Messages transport failed)\b/u,
   ],
   // Codex could not look up the ChatGPT account, for a reason it does not say.
   ['codex_account_unchecked', /\bworkspace routing discovery failed\b/u],
   [
     'usage_limit',
     new RegExp(
-      String.raw`\(status 402 Payment Required\)|\bsubscription:free-usage-exhausted\b|${LEAD}(?:You['’]ve hit your|You['’]ve reached your|(?:API Error: 400 )?You have reached your specified (?:[\w-]+ )?API usage limits|You['’]re out of usage credits|[^\n]+? requires usage credits\.|Your org is out of usage|(?:API Error: )?Your account can['’]t receive replies from Claude|Your workspace is out of credits\b|(?:turn failed: )?Insufficient Balance\b|(?:The model provider refused the request: )?(?:Free usage (?:limit reached|exceeded)|Key limit exceeded|This request requires more credits|Prompt tokens limit exceeded)\b)`,
+      String.raw`\(status 402 Payment Required\)|\bsubscription:free-usage-exhausted\b|${LEAD}(?:You['’]ve hit your|You['’]ve reached your|(?:API Error: 400 )?You have reached your specified (?:[\w-]+ )?API usage limits|You['’]re out of usage credits|[^\n]+? requires usage credits\.|Your org is out of usage|(?:API Error: )?Your account can['’]t receive replies from Claude|Your workspace is out of credits\b|Credit balance is too low\b|(?:turn failed: )?Insufficient Balance\b|(?:The model provider refused the request: )?(?:Free usage (?:limit reached|exceeded)|Key limit exceeded|This request requires more credits|Prompt tokens limit exceeded)\b)`,
       'u',
     ),
   ],
@@ -81,7 +81,9 @@ export function failedReplyReason(cause: FailedReplyCause): string {
     case 'usage_limit':
       return t('Usage limit reached')
     case 'auth':
-      return t('The API key or sign-in was rejected')
+      return t(
+        'Its sign-in is no longer valid. Sign it in again, ask its owner to, or switch to another runtime.',
+      )
     case 'plan_lapsed':
       return t('The Claude plan has ended or has a payment past due')
     case 'other':

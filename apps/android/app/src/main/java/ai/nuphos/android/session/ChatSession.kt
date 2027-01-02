@@ -50,7 +50,8 @@ class ChatSession(
     title: String = Words(R.string.chat_new_task),
     private val transfers: AttachmentTransfers = AttachmentTransfers(),
     private val readDetail: suspend (String, String, String) -> AgentConversationDetail = NuphosApi::conversationDetail,
-    private val readBefore: suspend (String, String, String, Int) -> AgentConversationDetail = NuphosApi::messagesBefore,
+    private val readBefore: suspend (String, String, String, Int) -> AgentConversationDetail =
+        { token, team, session, before -> NuphosApi.messagesBefore(token, team, session, before) },
     private val aiAllowed: () -> Boolean = AiAccess.bind(token),
     val creationRuntimeBinding: ai.nuphos.android.data.RuntimeBinding? = null,
     private val moveRuntime: suspend (String, String, String, ai.nuphos.android.data.AgentRuntime) -> ai.nuphos.android.data.RuntimeBinding = ai.nuphos.android.data.ConversationRuntimeApi::move,
@@ -60,6 +61,9 @@ class ChatSession(
     private val kept: LaunchChats? = null,
     private val ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     private val writeTranscript: suspend (String, String, String, String, List<ChatMessage>, Int?) -> String? = AgentChatApi::putTranscript,
+    /** The same read, reaching back over the given number of messages. */
+    private val readBack: suspend (String, String, String, Int) -> AgentConversationDetail =
+        { token, team, id, tail -> NuphosApi.conversationDetail(token, team, id, tail) },
 ) {
     private val localSenders = ai.nuphos.android.model.LocalMessageSenders()
     private var localSenderKey: String? = null
@@ -229,6 +233,8 @@ class ChatSession(
     private var submissionPending by mutableStateOf(false)
     /** Nothing in flight: a store may let it go without losing a reply or a send. */
     val idle: Boolean get() = !isStreaming && !submissionPending && queued.isEmpty()
+    /** A message not sent, or not known to be: only this chat holds it, so a store keeps the chat. */
+    val holdsUnsent: Boolean get() = rejectedSubmission != null || submissionUnproven
     private var replySubmissionPending = false
     private var repliedWaitKey: String? = null
     private var steeringPending by mutableStateOf(false)
@@ -266,6 +272,18 @@ class ChatSession(
     /** The run the pending message was sent with: only its own output says the server took the message. */
     private var submissionStreamId: String? = null
     private var submissionAccepted = false
+    /** The server has not said it took the message being sent. */
+    private val submissionUnproven get() = pendingSubmission != null && !submissionAccepted
+    /** The last message from a person before the pending one was first sent: the server can only have stored it after this one. */
+    private var submissionAfter: String? = null
+    /** Runs while the request that sent the pending message may still store it. */
+    private var submissionLanding: Job? = null
+    /** The unproven message while it is shown here after the server's messages, which do not have it. */
+    private var shownUnproven: String? = null
+    /** The unproven message once the server was found to have it, perhaps on an older page. */
+    private var foundSubmission: String? = null
+    /** The unproven message was found on the server: it is still settled, but there is no delivery to check. */
+    private val submissionFound get() = submissionUnproven && foundSubmission == pendingUserMessage?.id
     var runtimeRecoveryRequired by mutableStateOf(false)
         private set
     /** Counts sends the server queued. */
@@ -356,6 +374,8 @@ class ChatSession(
         read = { AgentChatApi.queue(token, teamId, sessionId) },
         remove = { AgentChatApi.unqueue(token, teamId, sessionId, it) },
         steer = { RuntimeApi.steerQueued(token, teamId, sessionId, it.text, it.id); reloadFromServer() },
+        onRead = ::showUnprovenOnce,
+        onMoved = ::settleMoved,
     )
     internal fun activateQueue(current: () -> Boolean) { serverQueue.invalidate(); queueCurrent = current }
     internal fun deactivateQueue() { queueCurrent = { false }; serverQueue.invalidate() }
@@ -444,7 +464,65 @@ class ChatSession(
     /** Not read yet in this launch: opening the chat reads it, even one already showing a kept read. */
     val needsLoad get() = !loaded || fromDevice
 
-    suspend fun load() {
+    /** How far back a jump had to read, so later reads keep what it found; null for the usual read. */
+    private var tail: Int? = null
+    private suspend fun readTranscriptDetail(): AgentConversationDetail =
+        tail?.let { readBack(token, teamId, sessionId, it) } ?: readDetail(token, teamId, sessionId)
+
+    /** [detail] itself, or a longer read of the same conversation that has the message, when [detail] starts after it. */
+    private suspend fun reachingBack(detail: AgentConversationDetail, messageId: String): AgentConversationDetail {
+        if (detail.messages.has(messageId)) return detail
+        var first = detail.messagesFirstIndex ?: 0
+        for (size in BACK) {
+            if (first == 0) return detail
+            val older = try {
+                readBack(token, teamId, sessionId, size)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return detail
+            }
+            if (older.messages.has(messageId)) {
+                tail = size
+                return older
+            }
+            first = older.messagesFirstIndex ?: 0
+        }
+        return detail
+    }
+
+    /** Whether the transcript as read has this message, sent on its own or into a running turn. */
+    fun has(messageId: String) = messages.has(messageId)
+
+    private fun List<ChatMessage>.has(messageId: String) = any { message ->
+        message.id == messageId || message.parts.any {
+            it is ChatPart.Data && it.name == "steering" && it.data["id"]?.stringValue == messageId
+        }
+    }
+
+    /**
+     * Reads again, then further back, for a message not in the transcript as read. Only between turns: a running
+     * turn holds its place in the list. One that is gone or cannot be read leaves the transcript as it was.
+     */
+    suspend fun loadBack(messageId: String) {
+        if (!hasAiAccess || needsLoad || loadError != null || !idle || movingAgent || has(messageId)) return
+        val generation = transportGeneration
+        val short = try { readTranscriptDetail() } catch (e: CancellationException) { throw e } catch (_: Exception) { return }
+        val detail = reachingBack(short, messageId)
+        if (!detail.messages.has(messageId) || generation != transportGeneration || !hasAiAccess || !idle || movingAgent) return
+        val first = detail.messagesFirstIndex ?: 0
+        // Messages here the server has not stored yet stay.
+        if (!isNative && first + detail.messages.size < baseIndex + messages.size) return
+        // A poll already reading the shorter transcript must not put it back.
+        transportGeneration += 1
+        adoptMessages(detail.messages, first)
+        recordReadTranscript(detail)
+        lastSyncedSignature = signature()
+        keep(detail)
+    }
+
+    /** With [reaching], reads far enough back to have that message, if it is still there. */
+    suspend fun load(reaching: String? = null) {
         if (!hasAiAccess) return
         recallRows = emptySet()
         readTranscript = null
@@ -453,7 +531,8 @@ class ChatSession(
         try {
             val observedAt = RuntimeObservation.now()
             val watchReadRevision = watchRevision
-            val detail = readDetail(token, teamId, sessionId)
+            val read = readTranscriptDetail()
+            val detail = if (reaching == null) read else reachingBack(read, reaching)
             if (!hasAiAccess || detailGeneration != detailLoadGeneration) return
             fromDevice = false
             keep(detail)
@@ -703,6 +782,7 @@ class ChatSession(
         }
         val reply = isNative && canReply
         if (reply) lockRuntimeReply()
+        if (submissionFound) acceptPending()
         submissionPending = true
         pendingSubmission = submission
         rejectedSubmission = null
@@ -771,6 +851,9 @@ class ChatSession(
             messages = updated
         }
         localSenders.record(message.id, localSenderKey, currentLocalSender())
+        // A resend keeps the first place: an earlier request may have stored the message there.
+        if (pendingUserMessage?.id != message.id) submissionAfter = lastUserId()
+        shownUnproven = null
         if (messages.none { it.id == message.id }) messages = messages + message
         pendingUserMessage = message
         if (wasEmpty) {
@@ -996,7 +1079,15 @@ class ChatSession(
                         return@launch
                     }
                     is TurnResult.Completed -> {
-                        if (isNative) { releaseAcceptedAttachmentCopies(); submissionPending = false; replySubmissionPending = false; pendingSubmission = null; runtimeRecoveryRequired = false; isStreaming = false; phaseLabel = null; reloadFromServer(); return@launch }
+                        if (isNative) {
+                            // The stream can end, or be gone, without a word about the message: then the server is asked.
+                            val unproven = submissionUnproven
+                            if (!unproven) { releaseAcceptedAttachmentCopies(); pendingSubmission = null }
+                            runtimeRecoveryRequired = unproven && !submissionFound
+                            submissionPending = false; replySubmissionPending = false; isStreaming = false; phaseLabel = null
+                            reloadFromServer(streamOver = unproven)
+                            return@launch
+                        }
                         if (!result.sawTurnComplete && (result.paused == null || result.paused.autoResumable) && autoResumeAttempts < 10) {
                             autoResumeAttempts += 1
                             finalizeOrphans()
@@ -1022,13 +1113,7 @@ class ChatSession(
         submissionPending = false
         if (message != null && pendingSubmission != null) {
             if (definiteRejection && !submissionAccepted) {
-                // The server never took it: its bubble goes, and sending the draft again brings it back with the same id.
-                pendingUserMessage?.let { pending -> messages = messages.filterNot { it.id == pending.id } }
-                rejectedSubmission = pendingSubmission
-                retrySubmission = pendingSubmission
-                retryUserMessage = pendingUserMessage
-                pendingSubmission = null
-                runtimeRecoveryRequired = false
+                rejectPending()
             } else {
                 rejectedSubmission = null
                 runtimeRecoveryRequired = true
@@ -1071,6 +1156,25 @@ class ChatSession(
                 dispatch(ChatMessage.user(next), next)
             }
         }
+    }
+
+    /** The server never took it: its bubble goes, and sending the draft again brings it back with the same id. */
+    private fun rejectPending() {
+        pendingUserMessage?.let { pending -> messages = messages.filterNot { it.id == pending.id } }
+        rejectedSubmission = pendingSubmission
+        retrySubmission = pendingSubmission
+        retryUserMessage = pendingUserMessage
+        pendingSubmission = null
+        runtimeRecoveryRequired = false
+    }
+
+    /** The server has it: nothing is left to recover or to send again. */
+    private fun acceptPending() {
+        submissionAccepted = true
+        forgetRetry()
+        releaseAcceptedAttachmentCopies()
+        pendingSubmission = null
+        runtimeRecoveryRequired = false
     }
 
     private fun bounceClientOnlyTools(): Boolean {
@@ -1192,7 +1296,7 @@ class ChatSession(
                 if (!hasAiAccess) return@launch
                 if ((e as? AgentChatApi.Conflict.Other)?.code == "runtime_steering_unavailable") {
                     // This turn does not take it: the message waits for the next one, as on iOS and Desktop.
-                    if (queued.firstOrNull() == text) { behindTurn = ChatMessage.user(text); behindTurnAfter = messages.lastOrNull { it.role == ChatMessage.Role.User }?.id; keepWaiting() }
+                    if (queued.firstOrNull() == text) { behindTurn = ChatMessage.user(text); behindTurnAfter = lastUserId(); keepWaiting() }
                 } else if (RuntimeApi.definitelyRejected(e)) {
                     steeringRetryRequired = true
                     showError(e, Words(R.string.convtext_steering_rejected))
@@ -1215,7 +1319,7 @@ class ChatSession(
             try {
                 if (!permissions.writable) return@launch
                 // Read first: a message that did arrive and ran would run again.
-                val delivery = if (message.id == unclearBehindTurn) delivery(message.id) else Delivery.NotStored
+                val delivery = if (message.id == unclearBehindTurn) delivery(message.id, behindTurnAfter) else Delivery.NotStored
                 if (!hasAiAccess) return@launch
                 if (delivery == Delivery.Unknown) {
                     steeringRetryRequired = true
@@ -1322,23 +1426,62 @@ class ChatSession(
         unclearBehindTurn = id
         steeringRetryRequired = true
         landing?.cancel()
-        landing = scope.launch { delay(STORED_WITHIN_MS) }
+        landing = landingWindow()
     }
+
+    private fun landingWindow() = scope.launch { delay(STORED_WITHIN_MS) }
+
+    private fun lastUserId() = serverMessages().lastOrNull { it.role == ChatMessage.Role.User }?.id
+
+    /** The messages here without the one the server is not known to have. */
+    private fun serverMessages() = if (submissionUnproven) messages.filterNot { it.id == shownUnproven } else messages
+
+    /**
+     * The [server]'s messages, and last the unproven one if they do not have it: it stays on screen until it is settled.
+     * Not when it already shows in the queue, or was found on a page before these.
+     */
+    private fun withUnproven(server: List<ChatMessage>, first: Int): List<ChatMessage> {
+        val kept = pendingUserMessage?.takeIf { pending ->
+            submissionUnproven && server.none { it.id == pending.id } && serverQueue.items.none { it.id == pending.id } &&
+                (foundSubmission != pending.id || reachesBack(server, first, submissionAfter))
+        }
+        shownUnproven = kept?.id
+        return if (kept == null) server else server + kept
+    }
+
+    /** The queue was read: the unproven message shows there or here, not in both. */
+    private fun showUnprovenOnce() {
+        if (!submissionUnproven) return
+        val id = pendingUserMessage?.id
+        if (serverQueue.items.any { it.id == id }) foundSubmission = id
+        messages = withUnproven(serverMessages(), baseIndex)
+    }
+
+    /** The person moved the unproven message out of the server's queue: the server had it, and no longer keeps it under [id]. */
+    private fun settleMoved(id: String) {
+        if (!submissionUnproven || pendingUserMessage?.id != id) return
+        messages = serverMessages()
+        acceptPending()
+        error = null
+    }
+
+    /** Whether [read], which starts at the index [first], has every message after [after]. */
+    private fun reachesBack(read: List<ChatMessage>, first: Int?, after: String?) = first == 0 || read.any { it.id == after }
 
     private enum class Delivery { Stored, NotStored, Unknown }
 
     /**
      * Whether the server has the message [id], in its queue or in the chat. [Delivery.NotStored] needs a read that goes
-     * back to [behindTurnAfter], or to the start of the chat. A read that fails, or stops after [OLDER_PAGES], proves nothing.
+     * back to [after], or to the start of the chat. A read that fails, or stops after [OLDER_PAGES], proves nothing.
      */
-    private suspend fun delivery(id: String): Delivery {
+    private suspend fun delivery(id: String, after: String?): Delivery {
         try {
             // The queue first: a message leaves it only once it is in the chat.
             if (serverQueue.holds(id)) return Delivery.Stored
             var read = readDetail(token, teamId, sessionId)
             for (older in 0..OLDER_PAGES) {
                 if (read.messages.any { it.id == id }) return Delivery.Stored
-                if (read.messagesFirstIndex == 0 || read.messages.any { it.id == behindTurnAfter }) return Delivery.NotStored
+                if (reachesBack(read.messages, read.messagesFirstIndex, after)) return Delivery.NotStored
                 val first = read.messagesFirstIndex ?: break
                 if (older < OLDER_PAGES) read = readBefore(token, teamId, sessionId, first)
             }
@@ -1353,7 +1496,7 @@ class ChatSession(
         val id = unclearBehindTurn?.takeIf { it == behindTurn?.id && !steeringPending } ?: return
         if (settling?.isActive == true) return
         settling = scope.launch {
-            val delivery = delivery(id)
+            val delivery = delivery(id, behindTurnAfter)
             // Retry may have started meanwhile, and gets an answer of its own.
             if (hasAiAccess && !steeringPending && unclearBehindTurn == id && behindTurn?.id == id) {
                 if (delivery == Delivery.Stored) {
@@ -1418,7 +1561,7 @@ class ChatSession(
         if (server.isEmpty()) return
         val old = messages
         val oldBase = baseIndex
-        messages = server.mapIndexed { index, message ->
+        messages = withUnproven(server.mapIndexed { index, message ->
             val matched = old.firstOrNull { it.id == message.id } ?: run {
                 val localIndex = serverBase + index - oldBase
                 val local = old.getOrNull(localIndex)
@@ -1438,7 +1581,7 @@ class ChatSession(
                     listOf(merged), receipt.data["metadata"]).single()
             }
             merged
-        }
+        }, serverBase)
         baseIndex = serverBase
         reconcileSteeringReceipts()
     }
@@ -1464,34 +1607,64 @@ class ChatSession(
             retrySubmission?.attachments?.forEach { it.releaseOwnedCopy() }
             forgetRetry()
         }
-        if (!runtimeRecoveryRequired) return
+        if (!runtimeRecoveryRequired && !submissionFound) return
         val userId = pendingUserMessage?.id ?: return
         val canonicalReply = hasReply(detail, userId)
         val idle = detail.activeRun == null && (!isNative || detail.runtimeState?.get("actions")?.get("send")?.boolValue == true)
         if (canonicalReply && idle) {
-            submissionAccepted = true
-            forgetRetry()
-            releaseAcceptedAttachmentCopies()
-            pendingSubmission = null
-            runtimeRecoveryRequired = false
+            acceptPending()
         }
     }
 
-    suspend fun reloadFromServer() {
+    /**
+     * A failed send the server does not have goes back to the person as not sent, before the server's messages replace
+     * it here. One the server has, had or may have stays unconfirmed, unless its stream [ended] or its run goes on.
+     */
+    private suspend fun settleUnsent(detail: AgentConversationDetail, ended: Boolean = false) {
+        val id = pendingUserMessage?.id ?: return
+        if (!submissionUnproven || (!runtimeRecoveryRequired && !submissionFound) || isStreaming) return
+        val running = detail.activeRun?.streamId == submissionStreamId
+        if (running && !isNative) return
+        // In the chat, with its own run or after the stream it was waiting behind: nothing is left to ask about.
+        if ((running || ended || !runtimeRecoveryRequired) && detail.messages.any { it.id == id }) return acceptPending()
+        if (running) { foundSubmission = id; runtimeRecoveryRequired = false; return }
+        // Once found it is no longer on its way: if it is gone, that shows at once.
+        if (!ended && runtimeRecoveryRequired && submissionLanding?.isActive == true && reachesBack(detail.messages, detail.messagesFirstIndex ?: 0, submissionAfter)) return
+        val generation = transportGeneration
+        val delivery = delivery(id, submissionAfter)
+        if (!hasAiAccess || generation != transportGeneration || pendingUserMessage?.id != id || !submissionUnproven) return
+        // It is neither waiting nor in the chat any more: now there is something to check.
+        if (delivery == Delivery.NotStored && submissionFound) runtimeRecoveryRequired = true
+        if (delivery == Delivery.Stored) foundSubmission = id
+        when {
+            // Still in the queue, or it just left it: it stays on screen until the chat that is read has it.
+            delivery == Delivery.Stored && (ended || !runtimeRecoveryRequired) ->
+                if (reachesBack(detail.messages, detail.messagesFirstIndex ?: 0, submissionAfter)) runtimeRecoveryRequired = false else acceptPending()
+            delivery == Delivery.NotStored && foundSubmission != id && submissionLanding?.isActive != true -> { rejectPending(); error = null }
+            // Nothing proven: the next read waits as long again.
+            submissionLanding?.isActive != true -> submissionLanding = landingWindow()
+        }
+    }
+
+    suspend fun reloadFromServer() = reloadFromServer(streamOver = false)
+
+    private suspend fun reloadFromServer(streamOver: Boolean) {
         if (!hasAiAccess) return
         delay(400)
         if (!hasAiAccess || (isStreaming && !isNative)) return
         val generation = transportGeneration
         val observedAt = RuntimeObservation.now()
         val watchReadRevision = watchRevision
-        val detail = runCatching { readDetail(token, teamId, sessionId) }.getOrNull()
+        val detail = runCatching { readTranscriptDetail() }.getOrNull()
         if (generation != transportGeneration || movingAgent || !hasAiAccess) return
         if (detail == null) { recallRows = emptySet(); return }
         refreshMetadata(detail, observedAt, watchReadRevision)
         reconcileAdmission(detail)
+        settleUnsent(detail, ended = streamOver)
+        if (generation != transportGeneration || movingAgent || !hasAiAccess) return
         if (isStreaming) { recallRows = emptySet(); readTranscript = null; return }
         val serverTotal = (detail.messagesFirstIndex ?: 0) + detail.messages.size
-        if (isNative || serverTotal >= baseIndex + messages.size) { adoptMessages(detail.messages, detail.messagesFirstIndex ?: 0); keep(detail) }
+        if (isNative || serverTotal >= baseIndex + serverMessages().size) { adoptMessages(detail.messages, detail.messagesFirstIndex ?: 0); keep(detail) }
         else adoptReactions(detail.messages)
         recordReadTranscript(detail)
         lastSyncedSignature = signature()
@@ -1517,11 +1690,13 @@ class ChatSession(
                 val generation = transportGeneration
                 val observedAt = RuntimeObservation.now()
                 val watchReadRevision = watchRevision
-                val detail = runCatching { readDetail(token, teamId, sessionId) }.getOrNull()
+                val detail = runCatching { readTranscriptDetail() }.getOrNull()
                 if (generation != transportGeneration || movingAgent || !hasAiAccess) continue
                 if (detail == null) { recallRows = emptySet(); continue }
                 refreshMetadata(detail, observedAt, watchReadRevision)
                 reconcileAdmission(detail)
+                settleUnsent(detail)
+                if (generation != transportGeneration || movingAgent || !hasAiAccess) continue
                 val run = detail.activeRun
                 val follow = followOptions(run?.streamId)
                 if (follow != null) {
@@ -1530,7 +1705,7 @@ class ChatSession(
                     continue
                 }
                 if (!isStreaming) adoptReactions(detail.messages)
-                if (!isStreaming && (isNative || (detail.messagesFirstIndex ?: 0) + detail.messages.size > baseIndex + messages.size)) {
+                if (!isStreaming && (isNative || (detail.messagesFirstIndex ?: 0) + detail.messages.size > baseIndex + serverMessages().size)) {
                     adoptMessages(detail.messages, detail.messagesFirstIndex ?: 0)
                     recordReadTranscript(detail)
                     lastSyncedSignature = signature()
@@ -1567,8 +1742,8 @@ class ChatSession(
         if (isNative) adoptMessages(detail.messages, detail.messagesFirstIndex ?: 0)
         else {
             val lastUser = detail.messages.indexOfLast { it.role == ChatMessage.Role.User }
-            messages = if (lastUser >= 0) detail.messages.take(lastUser + 1) else detail.messages
             baseIndex = detail.messagesFirstIndex ?: 0
+            messages = withUnproven(if (lastUser >= 0) detail.messages.take(lastUser + 1) else detail.messages, baseIndex)
         }
     }
 
@@ -1601,7 +1776,7 @@ class ChatSession(
         while (coroutineContext.isActive && hasAiAccess) {
             val shouldResume = !forceFresh && (options.explicitResume || reconnects > 0 || resumeFrom > 0 || (isNative && accepted))
             forceFresh = false
-            val window = transcriptWindow(full = sendFullTranscript, rebase = rebaseTo)
+            val window = transcriptWindow(options.streamId, full = sendFullTranscript, rebase = rebaseTo)
             val firstPost = resumeFrom == 0 && !accepted
             // Reading a run again from its start repeats what its commands printed.
             if (resumeFrom == 0 && liveOutputStreamId == options.streamId) liveToolOutput = LiveToolOutput()
@@ -1640,8 +1815,10 @@ class ChatSession(
                         val frame = JsonValue.parse(event.data) ?: return@collect
                         resumeFrom = cursor.decoded(frame)
                         streamCursors[options.streamId] = resumeFrom
-                        if (pendingSubmission != null) submissionAccepted = true
                         val type = frame["type"]?.stringValue ?: return@collect
+                        // Another run's output, or a stream that is over or gone, does not say the server took this message.
+                        if (pendingSubmission != null && options.streamId == submissionStreamId && type != "atlas-stream-done" &&
+                            frame["errorCode"]?.stringValue != "stream_unresumable") submissionAccepted = true
                         accepted = true
                         if (type == "error") {
                             val code = frame["errorCode"]?.stringValue
@@ -1683,6 +1860,9 @@ class ChatSession(
                 throw e
             } catch (e: Exception) {
                 streamError = e
+            } finally {
+                // However a send ends, also cancelled to follow another run, it may still store the message.
+                if (!shouldResume && submissionUnproven) { submissionLanding?.cancel(); submissionLanding = landingWindow() }
             }
             val err = streamError
             if (err is CancellationException) return TurnResult.Aborted
@@ -1700,7 +1880,7 @@ class ChatSession(
                             (!isNative && pendingSubmission == null && conflict is AgentChatApi.Conflict.StreamNotResumable)) -> {
                         usedFreshFallback = true
                         if (conflict is AgentChatApi.Conflict.StreamNotResumable) {
-                            val detail = runCatching { readDetail(token, teamId, sessionId) }.getOrNull()
+                            val detail = runCatching { readTranscriptDetail() }.getOrNull()
                                 ?: return TurnResult.Failed(conflict.message ?: conflict.toString())
                             val sent = messages.lastOrNull { it.role == ChatMessage.Role.User }?.id
                             when (val next = StreamGone.decide(detail.messages, detail.activeRun?.streamId, sent)) {
@@ -1737,7 +1917,7 @@ class ChatSession(
                     }
                     // Messages here the server never stored: take the server's transcript.
                     code == "invalid_message_batch" && !accepted -> {
-                        runCatching { readDetail(token, teamId, sessionId) }.getOrNull()?.let { adoptMessages(it.messages, it.messagesFirstIndex ?: 0) }
+                        runCatching { readTranscriptDetail() }.getOrNull()?.let { adoptMessages(it.messages, it.messagesFirstIndex ?: 0) }
                         return TurnResult.Failed(Words(R.string.convtext_task_reloaded), definiteRejection = true)
                     }
                     conflict is AgentChatApi.Conflict.Other && reconnects == 0 && err.code in GATEWAY && gatewayRetries < 3 -> {
@@ -1806,7 +1986,6 @@ class ChatSession(
         assistantIndex: Int?,
         reducer: UIStreamReducer?,
     ): Pair<Int?, UIStreamReducer?> {
-        if (pendingSubmission != null) submissionAccepted = true
         var idx = assistantIndex
         var red = reducer
         when (type) {
@@ -1827,14 +2006,14 @@ class ChatSession(
                 return null to null
             }
             "atlas-turn-start" -> {
-                messages = RuntimeTranscript.userTurn(decodeMessages(frame["messages"]), messages)
+                messages = withUnproven(RuntimeTranscript.userTurn(decodeMessages(frame["messages"]), serverMessages()), baseIndex)
                 return null to null
             }
             "data-steering" -> {
                 val data = frame["data"]
                 val id = data?.get("id")?.stringValue
                 val target = idx?.let { messages.getOrNull(it)?.id }
-                    ?: messages.lastOrNull()?.takeIf { it.role == ChatMessage.Role.Assistant }?.id
+                    ?: serverMessages().lastOrNull()?.takeIf { it.role == ChatMessage.Role.Assistant }?.id
                 if (id != null) addSteering(id, data["text"]?.stringValue.orEmpty(), target, data["metadata"])
                 if (red != null && idx != null) messages.getOrNull(idx)?.let { red.message = it }
                 return idx to red
@@ -1847,14 +2026,14 @@ class ChatSession(
                 if (type == "atlas-turn-complete") releaseAcceptedAttachmentCopies()
                 submissionPending = false
                 replySubmissionPending = false
-                pendingSubmission = null
-                runtimeRecoveryRequired = false
+                // Another run's end leaves a message the server has not confirmed as it was.
+                if (!submissionUnproven) { pendingSubmission = null; runtimeRecoveryRequired = false }
                 phaseLabel = null
                 return idx to red
             }
             "atlas-autonomous-turn-start" -> {
                 val id = frame["messageId"]?.stringValue ?: return idx to red
-                messages = RuntimeTranscript.autonomous(id, messages)
+                messages = withUnproven(RuntimeTranscript.autonomous(id, serverMessages()), baseIndex)
                 idx = messages.indexOfFirst { it.id == id }
                 red = UIStreamReducer(messages[idx])
                 return idx to red
@@ -1881,8 +2060,8 @@ class ChatSession(
         }
         if (idx == null) {
             val m = ChatMessage(role = ChatMessage.Role.Assistant, parts = emptyList())
-            messages = messages + m
-            idx = messages.lastIndex
+            messages = withUnproven(serverMessages() + m, baseIndex)
+            idx = messages.indexOfLast { it.id == m.id }
             red = UIStreamReducer(m)
         }
         val i = idx ?: return idx to red
@@ -1909,8 +2088,8 @@ class ChatSession(
         var red = reducer
         if (idx == null) {
             val m = ChatMessage(role = ChatMessage.Role.Assistant, parts = emptyList())
-            messages = messages + m
-            idx = messages.lastIndex
+            messages = withUnproven(serverMessages() + m, baseIndex)
+            idx = messages.indexOfLast { it.id == m.id }
             red = UIStreamReducer(m)
         }
         val i = idx ?: return idx to red
@@ -1943,7 +2122,9 @@ class ChatSession(
 
     private data class Window(val messages: List<ChatMessage>, val baseIndex: Int)
 
-    private fun transcriptWindow(full: Boolean, rebase: Int?): Window {
+    private fun transcriptWindow(streamId: String, full: Boolean, rebase: Int?): Window {
+        // Only its own request may hand the server the unproven message.
+        val messages = if (streamId == submissionStreamId) messages else serverMessages()
         val base = rebase ?: baseIndex
         val lastUser = messages.indexOfLast { it.role == ChatMessage.Role.User }
         val from = if (full || lastUser <= 0) 0 else lastUser
@@ -1979,7 +2160,7 @@ class ChatSession(
         if (messages.any { it.isIncomplete }) return
         val sig = signature()
         if (sig == lastSyncedSignature) return
-        val wire = messages.map { it.forWire }
+        val wire = serverMessages().map { it.forWire }
         try {
             val skipped = writeTranscript(token, teamId, sessionId, title, wire, if (transcriptFullResend) null else (transcriptRebasedTo ?: baseIndex))
             if (skipped in setOf("server_authoritative", "slack_bound")) serverOwnedTranscript = true
@@ -2091,6 +2272,8 @@ class ChatSession(
         private const val STORED_WITHIN_MS = 30_000L
         /** How many pages of 100 messages to read behind the last 100 while looking for an unclear message. */
         private const val OLDER_PAGES = 10
+        /** How far back a jump reads, in turn; the server gives no more than the last in one read. */
+        private val BACK = listOf(300, 1_000)
         private val GATEWAY = setOf(502, 503, 504, 520, 521, 522, 523, 524)
         private val CLIENT_CAPABILITIES = mapOf("localTools" to false, "serverQueue" to true, "secretCard" to true)
 

@@ -91,7 +91,7 @@ until someone re-reviews the patch.
 | Path in the image                           | What it does                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/opt/nuphos-claude-agent-acp`              | Claude adapter (0.74.0, Agent SDK 0.3.358), patched to publish session state and to bridge HTTP MCP servers                                                                                                                                                                                                                                                    |
-| `/opt/nuphos-codex-acp`                     | Codex adapter (1.1.4, Codex CLI 0.180.0), patched for per-session instructions and environment, MCP bridging, and steering an active turn                                                                                                                                                                                                                      |
+| `/opt/nuphos-codex-acp`                     | Codex adapter (1.1.4, Codex CLI 0.180.0), patched for per-session instructions and environment, MCP bridging, steering an active turn, and reading `AGENTS.md` as plain text without loading the folder's own `.codex` settings                                                                                                                                |
 | `/usr/local/bin/nuphos-runtime-start`       | The entrypoint: checks a password set in the environment and derives the operator key from it, points openab's console at a password file from an earlier version, lays out `/workspace` the way a provisioned pod does, then becomes openab                                                                                                                   |
 | `/etc/openab/config.toml`                   | The gateway config openab reads, so the container starts with nothing mounted; a mount at this path replaces it                                                                                                                                                                                                                                                |
 | `/opt/runtime-defaults.mjs`                 | Applies a model, reasoning effort and fast-mode default to a new session                                                                                                                                                                                                                                                                                       |
@@ -136,8 +136,8 @@ replacement depends on the runtime home volume, as for native session history.
 ### Command-line tools
 
 The image ships only what the agent loop and the skills use on every turn:
-`git`, `gh`, `jq`, `ripgrep`, `curl`, `python3` (with `venv`), `kubectl` and
-`zeabur`. Every other tool a skill may reach for is a small shim on `PATH` that
+`git`, `gh`, `jq`, `ripgrep`, `curl`, `python3` (with `venv`) and `kubectl`.
+Every other tool a skill may reach for is a small shim on `PATH` that
 installs the pinned release the first time it runs and then hands over to it, so
 `aws s3 ls` works as it always did — the first call just takes longer and needs
 network access.
@@ -274,8 +274,7 @@ runtime generates a password, stores it in `/home/node/.nuphos-runtime/auth-key`
 local compose stack uses it), and the console takes it as its password and as a
 connection.
 
-The volume also keeps the account the runtime signs in with
-(`/home/node/.claude` for Claude Code, `/home/node/.codex` for Codex) and the
+The volume also keeps the account the runtime signs in with and the
 command-line tools it installs on first use across container replacement.
 
 ACP is then served at `ws://<host>:8080/acp`. Nuphos no longer connects to it: a
@@ -319,7 +318,7 @@ one to a runtime it did not provision; it only shows what the runtime reports.
 
 | Variant       | Sign in on the host                                                                            | Credential                                     |
 | ------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `claude-code` | `docker exec -it nuphos-runtime claude auth login` (or run `claude` and use `/login`)          | `/home/node/.claude/.credentials.json`         |
+| `claude-code` | Sign in from the app (below)                                                                   | The runtime's own folder under `/home/node`    |
 | `codex`       | `docker exec -it nuphos-runtime codex login --device-auth`                                     | `/home/node/.codex/auth.json`                  |
 | `grok`        | `docker exec -it nuphos-runtime grok login --device-auth`                                      | `/home/node/.grok/auth.json`                   |
 | `antigravity` | Sign in from the app (below)                                                                   | Official CLI keyring (status via `agy models`) |
@@ -327,14 +326,20 @@ one to a runtime it did not provision; it only shows what the runtime reports.
 | `hermes`      | Sign in from the app (below)                                                                   | `/home/node/.hermes/auth.json`                 |
 | `dsh`         | Sign in from the app (below)                                                                   | `/home/node/.dsh/.credentials.yaml`            |
 
+For Claude Code, `docker exec -it nuphos-runtime claude auth login` does not sign in a
+runtime that joined with a token: that login goes to a folder the runtime does not
+read. Choose **+** on the computer's card, then **Claude Code**, and follow the
+sign-in.
+
 You can also sign in from the app once the runtime is connected (see below). Either
 way the credential is written inside the container, so mount the `/home/node` volume
 from the quick start to keep it.
 
-For Claude Code there is a third option: set `CLAUDE_CODE_OAUTH_TOKEN` on the
-container yourself, for example to a token from `claude setup-token`. That token
-takes precedence over any stored login, so the runtime then turns off sign-in from
-the app and does not report a sign-in state.
+On a runtime that joins with a token, you can also set `CLAUDE_CODE_OAUTH_TOKEN`
+on the container, for example to a token from `claude setup-token`. Claude Code is
+then listed as signed in and uses that token instead of an account signed in from
+the app. An API key, a gateway or a token shared from your Vault is used instead
+of it.
 
 ### Connecting it to Nuphos
 
@@ -362,12 +367,14 @@ it only to teams that may share them.
 Nuphos conversations have separate CLI homes under
 `~/.nuphos/session-homes/<sha256-conversation-id>`. Both adapters give shell tools
 that conversation's `HOME`, XDG directories, and explicit config paths for gcloud,
-gh, AWS, Kubernetes, Azure, Docker, Git, npm and GPG. Exactly nine caches stay in
+gh, AWS, Kubernetes, Azure, Docker, Git, npm and GPG. Exactly ten caches stay in
 the runtime home and are shared by every conversation: `GOCACHE`, `GOMODCACHE`,
 `BUN_INSTALL_CACHE_DIR`, `PLAYWRIGHT_BROWSERS_PATH`, `PIP_CACHE_DIR`,
 `UV_CACHE_DIR`, the npm cache (`npm_config_cache`, `<runtime home>/.npm`), the pnpm
 store (`<runtime home>/.local/share/pnpm/store`, set through `pnpm_config_store_dir`
-and the conversation's `pnpm/rc`) and Gradle's `caches/` (the conversation's
+and the conversation's `pnpm/rc`), pnpm's registry metadata (the `metadata*`
+directories under the conversation's `$XDG_CACHE_HOME/pnpm` link into
+`<runtime home>/.cache/pnpm`; the rest of that directory stays per conversation) and Gradle's `caches/` (the conversation's
 `~/.gradle/caches` links to `<runtime home>/.gradle/caches`; `gradle.properties`
 stays per conversation). Cargo's registry is not shared: Cargo locks it from
 `CARGO_HOME`, so two homes sharing one registry would not see each other's lock. `XDG_CACHE_HOME` remains
@@ -752,14 +759,12 @@ and the app says to check that the computer can reach that site.
 ### Terminal sign-in on a person's computer
 
 On a person's computer, the computer's own Grok Build, DeepSeek Harness, Hermes Agent,
-Cursor, CodeBuddy and MiniMax Code runtimes start signed in when the terminal CLI
+Cursor and CodeBuddy runtimes start signed in when the terminal CLI
 already is. Each runtime's home (`<provider>-home`) holds a link to only the CLI's login file,
 so its config, MCP servers and sessions stay apart from the terminal's:
 `~/.grok/auth.json`, `~/.dsh/.credentials.yaml`, `~/.hermes/auth.json`,
 Cursor's `auth.json` (`~/.cursor` on macOS, `~/.config/cursor`
-elsewhere), CodeBuddy's `Tencent-Cloud.coding-copilot.info` under its data directory, and
-MiniMax Code's `auth-state.json` and `auth.json` under `~/.minimax/auth/prod/{en,cn}/mcode-public`
-with its region choice, `~/.minimax/preferences/mcode-region.json`.
+elsewhere), and CodeBuddy's `Tencent-Cloud.coding-copilot.info` under its data directory.
 Only a file the terminal has is linked, never copied, so a sign-in made from Nuphos stays in
 the runtime's home. DeepSeek Harness takes its route from the `acp` profile, not the login, so a
 linked OpenCode Go or DeepSeek account login gets the profile overlay a sign-in from Nuphos
@@ -776,8 +781,11 @@ for an API key, `omp login` in a terminal of its own for an account). An added r
 and every runtime on a computer from Nuphos keep a login of their own. When the runtime that uses
 the terminal's login is not listed, adding one in Desktop offers **Use this computer's sign-in**,
 which lists that runtime again instead. A login the CLI keeps in an OS keyring
-or the macOS Keychain (Cursor's default on macOS, MiniMax Code's keyring store) is not a file
-and is not shared: sign in once from Nuphos, or set the CLI to its file store.
+or the macOS Keychain (Cursor's default on macOS) is not a file and is not shared: sign in once
+from Nuphos, or set the CLI to its file store.
+MiniMax Code is never linked to the terminal's login: `mcode` refuses a linked credential file
+and files its login under the path of its data directory, so a copy is not found either. Links
+made by earlier versions are dropped, because it cannot sign in over one.
 GitHub Copilot is never linked to the terminal's login: its `~/.copilot/config.json` also holds
 the terminal's trusted folders and plugins, and its token is normally in the Keychain. Each
 Copilot runtime signs in with `copilot-login.mjs`, which sets `storeTokenPlaintext` in the home's

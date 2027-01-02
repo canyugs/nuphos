@@ -4,7 +4,9 @@ import ai.nuphos.android.ui.components.NuphosFilledButton
 import ai.nuphos.android.ui.components.NuphosSpinner
 import ai.nuphos.android.ui.components.NuphosAlertDialog
 import ai.nuphos.android.ui.components.NuphosDialogButton
+import ai.nuphos.android.data.AccountApi
 import ai.nuphos.android.data.NuphosApi
+import ai.nuphos.android.data.Passkeys
 import ai.nuphos.android.data.StepUp
 import ai.nuphos.android.R
 import ai.nuphos.android.ui.login.LoginMetrics
@@ -40,7 +42,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -196,22 +200,59 @@ fun StepUpDialogHost() {
         onDispose { StepUp.hosted = false; StepUp.cancel() }
     }
     val activity = androidx.activity.compose.LocalActivity.current
-    if (StepUp.token != null) {
+    val email = LocalAuthSession.current.user?.email
+    if (StepUp.token != null && StepUp.signIn) {
+        SignInAgainDialog(email.orEmpty())
+    } else if (StepUp.token != null) {
         MfaCodeDialog(
             title = stringResource(R.string.shell_step_up_title),
             text = stringResource(R.string.shell_step_up_body),
             submitLabel = stringResource(R.string.shell_step_up_continue),
             onSubmit = { StepUp.submit(it) },
             onDismiss = { StepUp.cancel() },
-            passkey = if (activity != null) ({ StepUp.submitPasskey(activity) }) else null,
+            passkey = if (activity != null && Passkeys.available(activity)) ({ StepUp.submitPasskey(activity) }) else null,
             recoveryText = stringResource(R.string.shell_two_factor_recovery_body),
         )
     }
 }
 
+/** Without two-factor authentication: a code sent by email signs in again for the one request that asked. */
+@Composable
+private fun SignInAgainDialog(email: String) {
+    val context = LocalContext.current
+    val unsent = stringResource(R.string.shell_auth_email_incomplete)
+    var sending by remember { mutableIntStateOf(1) }
+    var busy by remember { mutableStateOf(true) }
+    var failed by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(sending) {
+        busy = true; failed = null
+        try { AccountApi("").requestSignInCode(email) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { failed = mfaErrorText(context, e) ?: unsent }
+        finally { busy = false }
+    }
+    NuphosAlertDialog(
+        onDismissRequest = StepUp::cancel,
+        title = { Text(stringResource(R.string.shell_step_up_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(stringResource(R.string.shell_step_up_email_body, email), modifier = Modifier.testTag("step-up.email"))
+                failed?.let { Text(it, style = LoginText.Footnote, color = loginPalette().red) }
+                MfaCodeForm(stringResource(R.string.shell_step_up_continue), allowsRecovery = false, onSubmit = { StepUp.submitSignIn(email, it) })
+                MfaLink(stringResource(R.string.shell_resend_code), enabled = !busy) { sending++ }
+            }
+        },
+        confirmButton = { NuphosDialogButton(onClick = StepUp::cancel) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
 /** A refused code, in the app's language. Other failures keep their own message. */
 private fun mfaErrorText(context: Context, e: Exception): String? = when ((e as? NuphosApi.Failure.Http)?.errorCode) {
     "invalid_mfa_code" -> context.getString(R.string.shell_auth_mfa_invalid)
+    "otp_invalid" -> context.getString(R.string.shell_auth_code_expired)
+    "otp_too_many_attempts" -> context.getString(R.string.shell_auth_too_many_attempts)
+    // Sent within the last minute, or over the send limit: the server does not say which.
+    "otp_cooldown" -> context.getString(R.string.shell_step_up_no_new_code)
     "mfa_too_many_attempts" -> context.getString(R.string.shell_auth_mfa_too_many)
     else -> e.message
 }

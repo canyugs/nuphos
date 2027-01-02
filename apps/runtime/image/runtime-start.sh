@@ -42,6 +42,22 @@ memory_watch &
 agent_home=${NUPHOS_AGENT_HOME:-${HOME:-}/.local/share/nuphos/agent}
 if [ -n "${NUPHOS_JOIN_TOKEN:-}" ]; then
   export NUPHOS_AGENT_HOME="$agent_home"
+  # The host's memory protection measures this container's own limit. Without one (or on
+  # cgroup v1) it reads the whole machine, so there it starts off. A setting the owner saved
+  # in Computer settings always has `stopDocker` and stays; a file without it came from here.
+  saved="$agent_home/memory-protection.json"
+  limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) || limit=
+  case $limit in '' | *[!0-9]*) limit= ;; esac
+  if [ -n "$limit" ] && [ $((limit >> 10)) -lt "$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)" ]; then
+    grep -qs '"stopDocker"' "$saved" || rm -f "$saved" \
+      || echo "Could not remove the saved memory protection default; memory protection stays off." >&2
+  elif [ ! -e "$saved" ]; then
+    # A full or read-only volume must not keep the host from starting.
+    { mkdir -p "$agent_home" && printf '{"enabled":false}\n' >"$saved.tmp" && mv "$saved.tmp" "$saved"; } || {
+      rm -f "$saved.tmp" || true
+      echo "Could not save the memory protection setting; starting with the host's default." >&2
+    }
+  fi
   exec node "${NUPHOS_LOCAL_RUNTIME_DIR:-/opt/nuphos-agent}/host.mjs"
 fi
 # A credential an earlier join left names a device that is gone, so a later join starts afresh.

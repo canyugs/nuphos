@@ -49,6 +49,8 @@ export function coreConfig() {
     // Set by deploy/compose and `bun run dev`: runtimes on this machine or the
     // compose network count as internal. Never applies to production backends.
     localStack: process.env.NODE_ENV !== 'production' && bool('NUPHOS_LOCAL_STACK', false),
+    // Whether a stalled event loop's log line names the code it was running (samples it always).
+    eventLoopStallStacks: bool('EVENT_LOOP_STALL_STACKS', true),
     // Whether an administrator may turn on end-to-end encryption for a team. Off by default while
     // it is being built; a team that already has it on keeps it.
     teamEncryptionEnabled: bool('NUPHOS_TEAM_ENCRYPTION_ENABLED', false),
@@ -63,6 +65,8 @@ export function coreConfig() {
       teamId: optional('ATLAS_ADMIN_TEAM_ID')?.toLowerCase(),
       cookieNames: optionalList('ATLAS_ADMIN_COOKIE_NAMES'),
     },
+    // The service asked whether a team may use a feature (lib/entitlements). Unset: every team may.
+    entitlementsUrl: optional('NUPHOS_ENTITLEMENTS_URL')?.replace(/\/$/, ''),
     auth: {
       jwtSecret: optional('NUPHOS_JWT_SECRET') ?? optional('JWT_SECRET_KEY'),
       publicBaseUrl: (

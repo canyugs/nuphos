@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Dp
@@ -60,7 +61,7 @@ import androidx.compose.ui.unit.dp
  * Android has no system material for this, so the same three pieces are built here:
  * 1. [nuphosBackdropSource] records the scrolling content into a layer.
  * 2. [nuphosBackdropGlass] draws that layer again behind a bar, offset to line up, blurred with a
- *    [BlurEffect] (a `RenderEffect`, API 31+; the app's minSdk is 33, so it is always available) and washed
+ *    [BlurEffect] (a `RenderEffect`, API 31+; older Android skips the blur) and washed
  *    with [tint], so the content shows through softly.
  * 3. [LocalNuphosChromeInsets] carries the bar heights to the lists, which add them to `contentPadding` so
  *    the first and last rows rest clear of the bars and can still scroll under them.
@@ -157,8 +158,8 @@ object NuphosEdgeFadeDefaults {
  * The blur is masked with a vertical gradient (an offscreen layer composited with [BlendMode.DstIn]), and the
  * [tint] wash runs from [NuphosEdgeFadeDefaults.EDGE_ALPHA] at the edge to clear; [tint]'s own alpha is ignored.
  * That is one extra offscreen layer the size of the bar on top of the blur [nuphosBackdropGlass] already pays.
- * Blur needs a `RenderEffect` (API 31); the app's minSdk is 33, so there is no older path to fall back to.
- * Where the layer cannot record (some layout previews) the gradient wash still draws alone.
+ * Blur needs a `RenderEffect` (API 31); below that, and where the layer cannot record (some layout previews),
+ * the gradient wash does the fading.
  */
 @Composable
 fun Modifier.nuphosBackdropEdgeFade(
@@ -235,6 +236,22 @@ fun NuphosComposerFadeBand(canvas: Color) {
  * rows are not covered at rest (iOS's scroll edge insets). Zero where nothing floats over the content.
  */
 val LocalNuphosChromeInsets = compositionLocalOf { PaddingValues(0.dp) }
+
+/**
+ * For a control pinned to the bottom of the content: it is left out while its top would be under the bars over the
+ * content, and is back once there is room, as iOS's `latestButton` (TranscriptList.swift). Goes after the padding
+ * that lifts the control off the bottom edge.
+ */
+@Composable
+internal fun Modifier.nuphosClearOfTopBar(): Modifier {
+    val bar = LocalNuphosChromeInsets.current.calculateTopPadding()
+    return layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        layout(placeable.width, placeable.height) {
+            if (constraints.maxHeight - placeable.height >= bar.roundToPx()) placeable.place(0, 0)
+        }
+    }
+}
 
 /**
  * A Scaffold's content that runs under its top bar: it takes the scaffold's [padding] everywhere except the top,

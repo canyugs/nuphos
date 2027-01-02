@@ -6,7 +6,6 @@ import { trimTrailingSlash } from 'hono/trailing-slash'
 import openApiDocument from '@/generated/api/openapi.json'
 import { configureTurnRunner } from '@/lib/agent/turn-runner'
 import { errorHandler, notFoundHandler } from '@/lib/errors'
-import { analyticsMiddleware } from '@/middleware/analytics'
 import { responseCompression } from '@/middleware/compression'
 import { jsonEtag } from '@/middleware/etag'
 import { requestLog } from '@/middleware/request-log'
@@ -29,7 +28,6 @@ import { cloudflareAppRoutes } from '@/routes/cloudflare-app'
 import { desktopRoutes } from '@/routes/desktop'
 import { discordRoutes } from '@/routes/discord'
 import { discordAppRoutes } from '@/routes/discord-app'
-import { downloadHandoffRateLimitRoutes } from '@/routes/download-handoff-rate-limit'
 import { feedbackRoutes } from '@/routes/feedback'
 import { githubAppRoutes } from '@/routes/github-app'
 import { gitlabAppRoutes } from '@/routes/gitlab-app'
@@ -94,10 +92,7 @@ app.use(
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   }),
 )
-// Capture every request as a PostHog `api_request` event. After cors so
-// preflights are visible to the skip filter; reads userId/teamId post-next.
-app.use('*', analyticsMiddleware)
-// Innermost, so request logs, spans and analytics record the 304 that is sent;
+// Innermost, so request logs and spans record the 304 that is sent;
 // still inside compression, so the tag hashes the uncompressed body.
 app.use('*', jsonEtag())
 
@@ -112,9 +107,6 @@ app.route('/auth', cliAuthRoutes)
 app.route('/auth', auth)
 app.route('/avatars', avatarsRoutes)
 app.route('/bot-faces', botFacesRoutes)
-// Server-to-server abuse fence for nuphos.ai's public email handoff. The route
-// authenticates its caller and fails closed when shared Redis is unavailable.
-app.route('/internal/download-handoff-rate-limit', downloadHandoffRateLimitRoutes)
 app.route('/internal/claude-code-runtime-skills', claudeCodeRuntimeSkills)
 app.route('/cli', cliRoutes)
 app.route('/desktop', desktopRoutes)

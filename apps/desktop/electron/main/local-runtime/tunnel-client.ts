@@ -1,8 +1,11 @@
+import { withOpenedSettings } from '../../vault/device-settings.ts'
+
 import { InstanceStreams } from './instance-streams.ts'
 import { reportMetrics } from './metrics-report.ts'
 import { agentsInTurn } from './runtime-turn.ts'
+import { TUNNEL_IDLE_TIMEOUT_MS, tunnelIdleTimeout } from './tunnel-idle.ts'
 import { binaryFrame, parseFrame } from './tunnel-protocol.ts'
-import { connectLocalStream } from './tunnel-streams.ts'
+import { connectLocalStream, onSocketEnd } from './tunnel-streams.ts'
 
 import type { BackendFrame, OpenFrame, TunnelDrop } from './tunnel-protocol.ts'
 import type { SocketLike, TunnelClientDeps } from './tunnel-streams.ts'
@@ -13,17 +16,6 @@ const OPEN = 1
 const CLOSE_SUPERSEDED = 4000
 const CLOSE_REVOKED = 4003
 const RECONNECT_BACKOFF_MS = [500, 1_000, 2_000, 5_000, 10_000]
-
-/** The backend pings every 5s; silence this long means the socket is dead. */
-export const TUNNEL_IDLE_TIMEOUT_MS = 12_000
-
-/** A backend that says it pings faster is given proportionally less silence, never more. */
-export function tunnelIdleTimeout(heartbeatMs: unknown): number {
-  if (typeof heartbeatMs !== 'number' || !Number.isInteger(heartbeatMs) || heartbeatMs <= 0)
-    return TUNNEL_IDLE_TIMEOUT_MS
-
-  return Math.min(Math.max(Math.round(heartbeatMs * 2.4), 500), TUNNEL_IDLE_TIMEOUT_MS)
-}
 
 /** The socket in use, with the time of the last frame it received; unset until it opens. */
 type Live = { socket: SocketLike; lastFrameAt?: number; idleMs?: number }
@@ -46,7 +38,10 @@ export class RuntimeTunnelClient {
 
   constructor(deps: TunnelClientDeps) {
     this.deps = deps
-    this.instanceStreams = new InstanceStreams(deps.instances, (frame) => this.send(frame))
+    this.instanceStreams = new InstanceStreams(
+      withOpenedSettings(deps.instances, deps.sealedTeams),
+      (frame) => this.send(frame),
+    )
     if (deps.activity) deps.activity.inTurn = () => agentsInTurn(deps)
   }
 
@@ -97,6 +92,8 @@ export class RuntimeTunnelClient {
         localBrowserView: Boolean(this.deps.connectBrowserView),
         localAttachments: Boolean(this.deps.connectAttachments),
         fileImport: Boolean(this.deps.connectFile),
+        sealedTools: Boolean(this.deps.sealedTeams),
+        sealedSettings: Boolean(this.deps.sealedTeams),
         secureFileRead: Boolean(this.deps.connectFile),
         secureFileWrite: Boolean(this.deps.connectAttachments && this.deps.connectFile),
       },
@@ -147,9 +144,14 @@ export class RuntimeTunnelClient {
   /** Silence counts from the last thing the open socket received, its opening included. */
   private armIdle(live: Live, lastFrameAt = live.lastFrameAt): void {
     live.lastFrameAt = lastFrameAt
+    const received = live.socket.bytesReceived?.()
+
     clearTimeout(this.idleTimer)
     this.idleTimer = setTimeout(() => {
       if (this.live !== live) return
+      // A large message still arriving is not silence: the pings are queued behind it.
+      if (lastFrameAt !== undefined && live.socket.bytesReceived?.() !== received)
+        return this.armIdle(live)
       this.drop('idle')
       this.lost()
     }, live.idleMs ?? TUNNEL_IDLE_TIMEOUT_MS)
@@ -202,13 +204,12 @@ export class RuntimeTunnelClient {
       this.armIdle(live, Date.now())
       if (frame) this.handle(frame)
     })
-    // A failed connection fires `error` and then `close`; only `close` says why, in its code.
-    socket.addEventListener('close', (event) => {
+    onSocketEnd(socket, (code) => {
       if (this.live !== live) return
-      this.drop('closed', event.code)
+      this.drop('closed', code)
       // Taken over: redial with reclaim, which the backend refuses while the other app holds it.
-      if (event.code === CLOSE_SUPERSEDED) this.superseded = true
-      const revoked = event.code === CLOSE_REVOKED
+      if (code === CLOSE_SUPERSEDED) this.superseded = true
+      const revoked = code === CLOSE_REVOKED
 
       if (revoked) this.running = false
       this.lost(revoked)
@@ -254,7 +255,7 @@ export class RuntimeTunnelClient {
     }
   }
 
-  private open({ s, purpose, provider = 'claude-code', instanceId, binary }: OpenFrame): void {
+  private open({ s, purpose, provider = 'claude-code', ...ask }: OpenFrame): void {
     if (this.streams.has(s) || this.instanceStreams.has(s)) return
     if (purpose === 'instances') {
       this.instanceStreams.open(s)
@@ -263,8 +264,8 @@ export class RuntimeTunnelClient {
     }
     const runtime =
       purpose === 'transport' || purpose === 'control'
-        ? this.deps.connectRuntime(purpose, provider, instanceId)
-        : connectLocalStream(this.deps, purpose, instanceId)
+        ? this.deps.connectRuntime(purpose, provider, ask.instanceId, ask.teamId)
+        : connectLocalStream(this.deps, purpose, ask)
 
     if (!runtime) {
       this.send({ t: 'close', s, reason: 'The local runtime is not running' })
@@ -287,9 +288,9 @@ export class RuntimeTunnelClient {
       if (typeof data === 'string') this.send({ t: 'data', s, d: data })
       // A desktop's bytes, in base64 for a backend that takes no binary frames.
       else if (Buffer.isBuffer(data))
-        this.send(binary ? binaryFrame(s, data) : { t: 'data', s, d: data.toString('base64') })
+        this.send(ask.binary ? binaryFrame(s, data) : { t: 'data', s, d: data.toString('base64') })
     })
-    runtime.addEventListener('close', () => {
+    onSocketEnd(runtime, () => {
       if (this.streams.get(s) !== stream) return
       this.streams.delete(s)
       this.deps.activity?.close(s)

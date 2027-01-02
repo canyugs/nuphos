@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import ai.nuphos.android.data.BotActions
+import ai.nuphos.android.data.ChannelMentionsApi
 import ai.nuphos.android.data.ConversationReadApi
 import ai.nuphos.android.data.ConversationActions
 import ai.nuphos.android.data.JsonValue
@@ -44,6 +45,8 @@ class AgentStore(
     context: Context,
     private val launchLists: LaunchLists = LaunchLists.preferences(context),
     private val launchChats: LaunchChats = LaunchChats.cache(context),
+    /** Whose permission pick this reads and keeps. */
+    accountId: String = "",
 ) {
     enum class Phase { Idle, Loading, Loaded, Failed }
 
@@ -52,6 +55,7 @@ class AgentStore(
     /** Where Bot share shortcuts live (#5751). */
     private val shortcutContext: Context = context.applicationContext ?: context
     private val prefs = context.getSharedPreferences("nuphos.prefs", Context.MODE_PRIVATE)
+    private val permissionPick = PermissionPick(prefs, accountId)
 
     var teams: List<Team> by mutableStateOf(emptyList())
         private set
@@ -334,7 +338,7 @@ class AgentStore(
     val widgetBots: List<ai.nuphos.android.widget.BotWidgetSnapshot.Bot>
         get() = selectedTeam?.id?.let { ai.nuphos.android.widget.BotWidgetSnapshot.bots(it, channels, bots, bots + conversations) }.orEmpty()
             // The widget's file outlives the app and shows on the home screen.
-            .map { if (TeamKeys.encrypts(it.teamId)) it.copy(lastMessage = null) else it }
+            .map { if (TeamKeys.encrypts(it.teamId)) it.copy(name = strings.getString(R.string.chats_bot), lastMessage = null) else it }
 
     private val botPins = BotPins(
         scope = {
@@ -645,7 +649,8 @@ class AgentStore(
         val id = row.sessionId
         val running = CatchUp(chat)
         catchUps[id] = running
-        storeScope.launch {
+        // Not Main.immediate: a read that ends without suspending must not show its row before [channels] is set.
+        storeScope.launch(Dispatchers.Main) {
             val limit = launch {
                 delay(PREVIEW_HOLD_MS)
                 if (catchUps[id] !== running) return@launch
@@ -763,6 +768,13 @@ class AgentStore(
         inbox?.takeIf { it.first == team.id }?.let { return it.second }
         return OpenQuestions(OpenQuestions.Api(token, team.id))
             .also { inbox = team.id to it }
+    }
+
+    /** Where the viewer is @mentioned in the workspace: listed and counted with [openQuestions]. */
+    fun channelMentions(): ChannelMentions? {
+        val team = selectedTeam ?: return null
+        if (disposed || !hasAiAccess()) return null
+        return ChannelMentions { ChannelMentionsApi.list(token, team.id) }
     }
 
     private fun resetHistory() {
@@ -1215,9 +1227,7 @@ class AgentStore(
     val credentialCatalogError: String? get() = credentials.error
     val credentialsReady: Boolean get() = !disposed && hasAiAccess() && credentials.isReady
     val credentialSelection: CredentialSelection get() = credentials.selection
-    var permissionMode by mutableStateOf(
-        PermissionMode.from(prefs.getString(PERMISSION_KEY, null)),
-    )
+    var permissionMode by mutableStateOf(PermissionMode.from(permissionPick.read()))
         private set
     var pendingPrompt: ai.nuphos.android.model.ComposerSubmission? = null
 
@@ -1233,13 +1243,14 @@ class AgentStore(
 
     /**
      * The chats kept in memory, as on Desktop (#3526): the most recent [RETAINED_CHATS]. One that is
-     * replying or sending is never let go, and a screen still holding one it lets go keeps using it.
+     * replying or sending, or holds an unsent message, is never let go, and a screen still holding one it
+     * lets go keeps using it.
      */
     private fun retained(key: SessionKey, make: () -> ChatSession): ChatSession {
         val session = sessions.remove(key) ?: make()
         sessions[key] = session
         val over = sessions.size - RETAINED_CHATS
-        if (over > 0) sessions.entries.filter { it.key != key && it.value.idle }.take(over).forEach { sessions.remove(it.key) }
+        if (over > 0) sessions.entries.filter { it.key != key && it.value.idle && !it.value.holdsUnsent }.take(over).forEach { sessions.remove(it.key) }
         return session
     }
     private val hasAiAccess = AiAccess.bind(token)
@@ -1258,7 +1269,7 @@ class AgentStore(
 
     fun updatePermissionMode(mode: PermissionMode) {
         permissionMode = mode
-        prefs.edit().putString(PERMISSION_KEY, mode.raw).apply()
+        permissionPick.write(mode)
     }
 
     fun updateCredentialSelection(selection: CredentialSelection) {
@@ -1707,6 +1718,5 @@ class AgentStore(
         /** The longest a chat's new preview waits for the chat to be read. */
         private const val PREVIEW_HOLD_MS = 10_000L
         private const val LAST_TEAM_KEY = "nuphos.workspace.lastTeamId"
-        private const val PERMISSION_KEY = "nuphos.agentPermissionMode"
     }
 }

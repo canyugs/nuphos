@@ -4,16 +4,40 @@ import { rmSync, writeFileSync } from 'node:fs'
 
 import { inDatabase } from './agent-sign-in-scenarios.ts'
 import { artifacts, until } from './processes.ts'
-import { newTask, pickAgent, send } from './ui.ts'
+import { newTask, pickAgent, send, turnFailed } from './ui.ts'
 
 import type { Scenario } from './ui.ts'
 
 const SENTENCE =
-  "This computer couldn't reach the model provider's API. Check its network, proxy or VPN, then resend your message."
+  "This computer couldn't reach the model provider's API. Check its network, proxy, VPN or API base URL, or switch to another computer if you have one, then resend your message."
 const UNCHECKED =
   "Codex couldn't check your ChatGPT account. Resend your message. If it keeps failing, check this computer's network, proxy or VPN, and whether Codex works there on its own."
 const REINSTALL =
   "This runtime couldn't start on its computer. Switch this Bot to another runtime, or reinstall it there from its official installer, then resend your message."
+
+// Fails a new Task's turn: the chat says the sentence and nothing raw, live and after a reload.
+// The delivery name also names the screenshots.
+const saysPlainly =
+  (prompt: string, name: string, raw: RegExp, message = SENTENCE): Scenario['run'] =>
+  async (page) => {
+    const sentence = page.getByText(message).filter({ visible: true }).first()
+    const checkNoRaw = async (when: string) => {
+      const count = await page.getByText(raw).count()
+
+      if (count > 0) throw new Error(`The chat shows the raw error ${count} times ${when}`)
+    }
+
+    await newTask(page)
+    await pickAgent(page, 'E2E fixture agent')
+    await send(page, `${prompt} E2E_DELIVERY:${name}`)
+    await turnFailed(page, message)
+    await checkNoRaw('live')
+    await page.screenshot({ path: `${artifacts}/${name}.png` })
+    await page.reload()
+    await sentence.waitFor()
+    await checkNoRaw('after a reload')
+    await page.screenshot({ path: `${artifacts}/${name}-reloaded.png` })
+  }
 
 export const providerUnreachableScenarios: Scenario[] = [
   {
@@ -35,24 +59,36 @@ export const providerUnreachableScenarios: Scenario[] = [
     name: 'OpenCode losing its connection says to check the network, live and after a reload',
     // The fixture fails it on purpose; the backend still logs the agent's error.
     expected: /Cannot connect to API: ECONNRESET/,
+    run: saysPlainly(
+      'Lose it E2E_OPENCODE_UNREACHABLE',
+      'opencode-unreachable',
+      /Cannot connect to API|ECONNRESET|verbose: true/,
+    ),
+  },
+  {
+    name: 'DeepSeek Harness failing to reach its API says to check the network, live and after a reload',
+    // The fixture fails it on purpose; the backend still logs the agent's error.
+    expected: /DeepSeek Messages transport failed/,
+    run: saysPlainly(
+      'Drop it E2E_DSH_UNREACHABLE',
+      'dsh-unreachable',
+      /Messages transport failed|turn failed:/,
+    ),
+  },
+  {
+    // Nothing listens at the base URL or proxy: Claude Code words a refused connection its own way.
+    name: 'a refused connection to the model API says to check the proxy or base URL',
+    // The fixture fails it on purpose; the backend still logs the agent's error.
+    expected: /Connection refused/,
     run: async (page) => {
-      const sentence = page.getByText(SENTENCE).filter({ visible: true }).first()
-      const checkNoRaw = async (when: string) => {
-        const raw = await page.getByText(/Cannot connect to API|ECONNRESET|verbose: true/).count()
-
-        if (raw > 0) throw new Error(`The chat shows the raw error ${raw} times ${when}`)
-      }
-
       await newTask(page)
       await pickAgent(page, 'E2E fixture agent')
-      await send(page, 'Lose it E2E_OPENCODE_UNREACHABLE E2E_DELIVERY:opencode-unreachable')
-      await sentence.waitFor()
-      await checkNoRaw('live')
-      await page.screenshot({ path: `${artifacts}/opencode-unreachable.png` })
-      await page.reload()
-      await sentence.waitFor()
-      await checkNoRaw('after a reload')
-      await page.screenshot({ path: `${artifacts}/opencode-unreachable-reloaded.png` })
+      await send(page, 'Refused E2E_API_REFUSED E2E_DELIVERY:api-refused')
+      await turnFailed(page, SENTENCE)
+      await page.screenshot({ path: `${artifacts}/api-refused.png` })
+      const raw = await page.getByText(/ECONNREFUSED|firewall or proxy/).count()
+
+      if (raw > 0) throw new Error(`The chat shows the raw error ${raw} times`)
     },
   },
   {
@@ -60,51 +96,54 @@ export const providerUnreachableScenarios: Scenario[] = [
     name: 'Codex timing out on ChatGPT says to check the network, live and after a reload',
     // The fixture fails it on purpose; the backend still logs the agent's error.
     expected: /workspace routing discovery timed out/,
-    run: async (page) => {
-      const sentence = page.getByText(SENTENCE).filter({ visible: true }).first()
-      const checkNoRaw = async (when: string) => {
-        const raw = await page
-          .getByText(/workspace routing discovery|did not respond in time/)
-          .count()
-
-        if (raw > 0) throw new Error(`The chat shows the raw or timeout error ${raw} times ${when}`)
-      }
-
-      await newTask(page)
-      await pickAgent(page, 'E2E fixture agent')
-      await send(page, 'Time out E2E_CODEX_ROUTING_TIMEOUT E2E_DELIVERY:codex-routing-timeout')
-      await sentence.waitFor()
-      await checkNoRaw('live')
-      await page.screenshot({ path: `${artifacts}/codex-routing-timeout.png` })
-      await page.reload()
-      await sentence.waitFor()
-      await checkNoRaw('after a reload')
-      await page.screenshot({ path: `${artifacts}/codex-routing-timeout-reloaded.png` })
-    },
+    run: saysPlainly(
+      'Time out E2E_CODEX_ROUTING_TIMEOUT',
+      'codex-routing-timeout',
+      /workspace routing discovery|did not respond in time/,
+    ),
   },
   {
     // Codex drops why the lookup failed: the chat showed its raw -32603 and no next step.
     name: 'Codex failing to check the ChatGPT account says what to try, live and after a reload',
     // The fixture fails it on purpose; the backend still logs the agent's error.
     expected: /workspace routing discovery failed/,
-    run: async (page) => {
-      const sentence = page.getByText(UNCHECKED).filter({ visible: true }).first()
-      const checkNoRaw = async (when: string) => {
-        const raw = await page.getByText(/workspace routing discovery|-32603/).count()
+    run: saysPlainly(
+      'Check it E2E_CODEX_ROUTING_FAILED',
+      'codex-routing-failed',
+      /workspace routing discovery|-32603/,
+      UNCHECKED,
+    ),
+  },
+  {
+    // Nobody waits on a setup turn, so it waits in the queue and runs once the lookup works.
+    name: 'a Codex account check failing once on a new Bot’s setup turn is tried again',
+    expected: /workspace routing discovery failed/,
+    run: async (page, stack) => {
+      await page.getByRole('tab', { name: /^Bots/ }).click()
+      await page.getByRole('button', { name: 'New', exact: true }).click()
+      await page.getByRole('menuitem', { name: 'New Bot', exact: true }).click()
+      await page.getByRole('textbox', { name: 'Bot name' }).fill('Routing Once')
+      writeFileSync(`${stack.acpLog}.codex-routing-opening`, '')
+      await page.getByRole('button', { name: 'Create', exact: true }).click()
+      const failed = () =>
+        inDatabase(
+          stack.mongoUri,
+          `const bot = await db.collection('agent_conversations').findOne({ title: 'Routing Once' })
+          const row = bot && await db.collection('agent_conversations').findOne({ timelineEvents: { $elemMatch: { kind: 'agent_reply_failed', agentId: bot.sessionId } } })
+          console.log(row ? 'yes' : 'no')`,
+        ) === 'yes'
+      // Its own row in the list, which previews what it posted.
+      const reply = page
+        .locator('[data-sidebar-row]')
+        .filter({ hasText: /Routing Once[\s\S]*POSTED/ })
 
-        if (raw > 0) throw new Error(`The chat shows the raw error ${raw} times ${when}`)
-      }
-
-      await newTask(page)
-      await pickAgent(page, 'E2E fixture agent')
-      await send(page, 'Check it E2E_CODEX_ROUTING_FAILED E2E_DELIVERY:codex-routing-failed')
-      await sentence.waitFor()
-      await checkNoRaw('live')
-      await page.screenshot({ path: `${artifacts}/codex-routing-failed.png` })
-      await page.reload()
-      await sentence.waitFor()
-      await checkNoRaw('after a reload')
-      await page.screenshot({ path: `${artifacts}/codex-routing-failed-reloaded.png` })
+      await until(
+        'the setup turn to answer or fail',
+        async () => failed() || (await reply.isVisible()),
+        120_000,
+      )
+      await page.screenshot({ path: `${artifacts}/codex-routing-onboarding.png` })
+      if (failed()) throw new Error('The new Bot’s setup turn failed and was left unanswered')
     },
   },
   {
@@ -202,12 +241,36 @@ export const codexAccountBotScenarios: Scenario[] = [
     name: 'a Bot chat names Codex failing to check the ChatGPT account',
     // The fixture fails it on purpose; the backend still logs the agent's error.
     expected: /workspace routing discovery failed/,
-    run: async (page) => {
+    run: async (page, stack) => {
       await page.getByRole('tab', { name: 'Bots' }).click()
       await page.locator('[data-sidebar-row]').filter({ hasText: 'E2E Bot' }).first().click()
       await page.getByText('Message E2E Bot', { exact: true }).waitFor()
+      const since = new Date().toISOString()
+
       await send(page, 'Check it E2E_CODEX_ROUTING_FAILED E2E_DELIVERY:codex-routing-bot')
-      await page.getByText('Couldn’t reply: Codex couldn’t check the ChatGPT account').waitFor()
+      const failed = page.getByText('Couldn’t reply: Codex couldn’t check the ChatGPT account')
+      const gaveUp = () =>
+        inDatabase(
+          stack.mongoUri,
+          `const bot = await db.collection('agent_conversations').findOne({ title: 'E2E Bot' })
+          const row = bot && await db.collection('agent_conversations').findOne({ timelineEvents: { $elemMatch: { kind: 'agent_reply_failed', agentId: bot.sessionId, at: { $gt: new Date(process.argv[2]) } } } })
+          console.log(row ? 'yes' : 'no')`,
+          since,
+        ) === 'yes'
+
+      // The wake is queued and tried again: the chat says so only once the queue gives up.
+      let saidEarly = false
+
+      await until('the Bot’s wake to be given up', async () => {
+        const shown = await failed.isVisible()
+        const over = gaveUp()
+
+        saidEarly ||= shown && !over
+
+        return over
+      })
+      if (saidEarly) throw new Error('The chat said it couldn’t reply while the wake was queued')
+      await failed.waitFor()
       await page.screenshot({ path: `${artifacts}/codex-routing-failed-bot-chat.png` })
     },
   },

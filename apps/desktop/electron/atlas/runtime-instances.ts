@@ -1,4 +1,7 @@
-import { call } from './client'
+import { sealSettings } from '../vault/conversation.ts'
+import { noteAnswer } from '../vault/device-settings.ts'
+
+import { call } from './client.ts'
 
 import type { OpenAbRuntimeStatus } from './claude-code'
 import type { SessionConfigPick, SessionConfigState } from '../../src/api/session-config-types'
@@ -18,8 +21,18 @@ function path(teamId: string, runtimeId?: string): string {
   return runtimeId ? `${base}/${encodeURIComponent(runtimeId)}` : base
 }
 
+/** A refused sign-in reads signed out here. The backend leaves `signedIn` as the computer
+ *  reports it, so that nothing there stops the turn that would clear the refusal. */
+export function refusedAsSignedOut(instance: RuntimeInstance): RuntimeInstance {
+  return instance.local?.signInRefused
+    ? { ...instance, local: { ...instance.local, signedIn: false } }
+    : instance
+}
+
 export async function listRuntimeInstances(teamId: string): Promise<RuntimeInstance[]> {
-  return (await call<{ runtimes: RuntimeInstance[] }>('GET', path(teamId))).runtimes
+  const { runtimes } = await call<{ runtimes: RuntimeInstance[] }>('GET', path(teamId))
+
+  return runtimes.map(refusedAsSignedOut)
 }
 export function updateRuntimeInstance(
   teamId: string,
@@ -73,16 +86,22 @@ export function cancelRuntimeLogin(
 ): Promise<void> {
   return call('DELETE', `${path(teamId, runtimeId)}/login`, { attemptId }, { retry: false })
 }
-export function submitRuntimeLoginCode(
+export async function submitRuntimeLoginCode(
   teamId: string,
   runtimeId: string,
   attemptId: string,
   code: string,
 ): Promise<RuntimeLoginStatus> {
+  // `local_<owner>_<device>[_<provider>[_<instance>]]`; without a provider it is Claude Code.
+  const [, , deviceId = '', provider = 'claude-code', added = provider] = runtimeId.split('_')
+  const answer = await sealSettings(teamId, deviceId, 'answerSignIn', added, { code })
+
+  if ('code' in answer) noteAnswer(deviceId, added, code)
+
   return call(
     'POST',
     `${path(teamId, runtimeId)}/login/code`,
-    { attemptId, code },
+    { ...answer, attemptId },
     { retry: false },
   )
 }

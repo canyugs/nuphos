@@ -3,12 +3,13 @@ import { useCallback, useInsertionEffect, useRef, useState } from 'react'
 
 import '@xyflow/react/dist/style.css'
 
+import { useTeamRole } from '../hooks/useTeamRole'
 import { useTheme } from '../hooks/useTheme'
 import { DEFAULT_FIT_PADDING, reactFlowProps } from '../lib/reactFlow'
 
 import { Canvas3D } from './canvas/Canvas3D'
 import { buildFlowEdges, buildFlowNodes } from './canvas/graph'
-import { snap } from './canvas/helpers'
+import { movedSince, snap } from './canvas/helpers'
 import { Inspector } from './canvas/Inspector'
 import { Toolbar, ViewTabs } from './canvas/Toolbar'
 import { useDiagramSync } from './canvas/useDiagramSync'
@@ -64,10 +65,11 @@ export function DiagramCanvas({ teamId, initial, onRename, onOpenUrl }: Props) {
   // State rather than a ref because the rebuild below reads it during render.
   const [dragging, setDragging] = useState(false)
 
-  const { past, future, setPast, setFuture, record, undo, redo } = useHistory(
-    diagramRef,
-    setDiagram,
-  )
+  const role = useTeamRole(teamId)
+  // A Viewer only looks: the backend refuses their save.
+  const canEdit = role !== undefined && role !== 'VIEWER'
+
+  const { past, future, record, rebase, undo, redo } = useHistory(diagramRef, setDiagram, canEdit)
   const saveState = useDiagramSync({
     teamId,
     initial,
@@ -76,9 +78,10 @@ export function DiagramCanvas({ teamId, initial, onRename, onOpenUrl }: Props) {
     diagramRef,
     onRenameRef,
     dragSnap,
+    onRemote: rebase,
   })
 
-  const editing = !threeD && mode === 'edit'
+  const editing = canEdit && !threeD && mode === 'edit'
   const view: DiagramView | undefined =
     diagram.views.find((v) => v.id === viewId) ?? diagram.views[0]
   const selectedNode = editing ? (diagram.nodes.find((n) => n.id === selectedNodeId) ?? null) : null
@@ -159,6 +162,7 @@ export function DiagramCanvas({ teamId, initial, onRename, onOpenUrl }: Props) {
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
       <Toolbar
         diagram={diagram}
+        canEdit={canEdit}
         editing={editing}
         threeD={threeD}
         mode={mode}
@@ -220,14 +224,13 @@ export function DiagramCanvas({ teamId, initial, onRename, onOpenUrl }: Props) {
                 }}
                 onNodeDragStop={() => {
                   setDragging(false)
-                  // Commit the final positions from ReactFlow's state into `diagram`.
-                  const posById = new Map(rfNodesRef.current.map((n) => [n.id, n.position]))
+                  // The others keep what `diagram` says, which a save may have moved.
+                  const posById = movedSince(dragSnap.current?.nodes, rfNodesRef.current)
 
+                  // Not the drag-start snapshot: a save may have brought in
+                  // someone else's changes since, and undo has to keep them.
                   if (dragSnap.current) {
-                    const s = dragSnap.current
-
-                    setPast((p) => [...p, s].slice(-50))
-                    setFuture([])
+                    record()
                     dragSnap.current = null
                   }
                   setDiagram((d) => ({

@@ -50,6 +50,8 @@ const body = (length: number) => 'Zx9Qa7Lm2'.repeat(Math.ceil(length / 9)).slice
 const pemLines = Array.from({ length: 6 }, () => body(64)).join('\n')
 const pem = (label: string, lines: string) =>
   `-----BEGIN ${label}PRIVATE KEY-----\n${lines}\n-----END ${label}PRIVATE KEY-----`
+const pgp = (lines: string) =>
+  `-----BEGIN PGP PRIVATE KEY BLOCK-----\n${lines}\n-----END PGP PRIVATE KEY BLOCK-----`
 
 const KEYS: [string, string][] = [
   ['aws-access-key-id', `AKIA${body(16).toUpperCase()}`],
@@ -75,6 +77,8 @@ const KEYS: [string, string][] = [
     'pem-private-key',
     pem('EC ', `Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,${body(32)}\n\n${pemLines}`),
   ],
+  ['pem-private-key', pgp(`\n${pemLines}\n${body(8)}\n=${body(4)}`)],
+  ['pem-private-key', pgp(`Version: GnuPG v2\nComment: made up\n\n${pemLines}\n=${body(4)}`)],
 ]
 
 test.each(KEYS)('%s: a key split anywhere is replaced as in whole text', (kind, key) => {
@@ -196,6 +200,18 @@ test('a private key block is replaced however short its lines are', () => {
     }
 })
 
+test.each([17_000, 60_000])('a private key block of %i characters is replaced', (length) => {
+  const lines = `${body(64)}\n`.repeat(Math.ceil(length / 65))
+  const block = pgp(`\n${lines}=${body(4)}`)
+
+  for (const text of [block, block.replaceAll('\n', '\\n')])
+    for (const size of [90, 1000]) {
+      const pieces = `use ${text} done`.match(new RegExp(`[^]{1,${size}}`, 'g')) ?? []
+
+      expect(streamed(pieces)).toBe('use [REDACTED:pem-private-key] done')
+    }
+})
+
 test('an unfinished key shape is shown when the turn ends', () => {
   expect(streamed(['the prefix is ', 'sk-', 'proj'])).toBe('the prefix is sk-proj')
   expect(streamed(['-----BEGIN PRIVATE KEY-----\n', body(64)])).toBe(
@@ -213,11 +229,11 @@ test('a run far longer than any key is not waited for', () => {
 })
 
 test('invisible characters count towards how much text is waited for', () => {
-  const hidden = '\u200B'.repeat(500)
+  const hidden = '\u200B'.repeat(1000)
 
   for (const [opening, most] of [
     ['sk-', 8192],
-    ['-----BEGIN PRIVATE KEY-----', 16_384],
+    ['-----BEGIN PRIVATE KEY-----', 65_536],
   ] as const) {
     const live = stream()
     let sent = opening
@@ -375,7 +391,7 @@ test('random splits of keys among text show what a whole scan shows', () => {
 
     expect(unmarked(streamed(chunks))).toBe(unmarked(redactTokenShapesSync(whole)))
   }
-})
+}, 30_000) // About 28,000 chunks: a loaded CI runner needs more than the default 5 s.
 
 test.each(KEYS)('%s: a key that begins a new message is replaced', (kind, key) => {
   for (let at = 6; at <= key.length; at++) {
@@ -699,11 +715,30 @@ test('a named value is replaced when a tool call splits it or its name', () => {
 })
 
 test('a name in the middle of a longer word does not name a value, however it is split', () => {
-  const whole = `xaws_secret_access_key = ${body(60)} done`
+  const whole = `xsecretaccesskey = ${body(60)} done`
 
   expect(redactTokenShapesSync(whole)).toBe(whole)
   for (const size of [1, 2, 3, 4, 7, 11])
     expect(streamed(whole.match(new RegExp(`[^]{1,${String(size)}}`, 'g')) ?? [])).toBe(whole)
+})
+
+test.each([
+  'R2_SECRET_ACCESS_KEY=',
+  'JOURNAL_AWS_SECRET_ACCESS_KEY=',
+  'NUPHOS_FILE_TRANSFER_S3_SECRET_ACCESS_KEY=',
+  'TF_VAR_secret_access_key = ',
+  'MY_SESSION_TOKEN=',
+  '{"name":"AWS_SECRET_ACCESS_KEY","value":"',
+  '- name: AWS_SECRET_ACCESS_KEY\n  value: ',
+  'deploy --secret-access-key ',
+  `"name": "AWS_SECRET_ACCESS_KEY",\n${' '.repeat(80)}"value": "`,
+])('a value after %j is replaced however it is split', (name) => {
+  const whole = `${name}${body(44)} done`
+  const shown = `${name}[REDACTED:aws-secret] done`
+
+  expect(redactTokenShapesSync(whole)).toBe(shown)
+  for (const size of [1, 2, 3, 4, 7, 11, 64])
+    expect(streamed(whole.match(new RegExp(`[^]{1,${String(size)}}`, 'g')) ?? [])).toBe(shown)
 })
 
 test('words that begin like a key neither wait for the end of a tool call nor change what follows', () => {

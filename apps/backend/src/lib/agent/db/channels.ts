@@ -7,9 +7,11 @@ import { fenceUntrusted } from '../untrusted-content'
 
 import { canReply, readableConversationScope } from './access'
 import { chatName } from './archive'
+import { artifactNotes } from './artifact-notes'
 import { guestOf } from './bot-guests'
-import { fromOwner, fromRequesterBot, readNote, requesterBots } from './channel-notes'
 import { markChannelRead } from './channel-cursor'
+import { fromOwner, fromRequesterBot, readNote, requesterBots } from './channel-notes'
+import { sharedInstructions } from './channel-setup'
 import { agentConversations, agentMessages } from './shared'
 
 import type { AgentConversation } from './shared'
@@ -219,7 +221,7 @@ export async function readChannelMessages(
             }
           : null,
         sentAt: metadata?.sentAt ?? null,
-        text: fenced(postText(doc.parts)),
+        text: fenced([postText(doc.parts), ...artifactNotes(doc.parts)].join('\n')),
         // The earlier post it answers.
         ...(metadata?.replyTo
           ? { replyTo: fenced(`${metadata.replyTo.authorName}: ${metadata.replyTo.text}`) }
@@ -232,9 +234,7 @@ export async function readChannelMessages(
     ...(history ? {} : { upTo: last?.index }),
     // For history, whether older posts remain.
     more: docs.length > size,
-    ...(channel.instructions
-      ? { sharedInstructions: fenceUntrusted('channel-setup', channel.instructions, '') }
-      : {}),
+    ...sharedInstructions(channel),
     ...(channel.leadAgentSessionId && channel.agentSessionIds?.includes(channel.leadAgentSessionId)
       ? { leadAgentSessionId: channel.leadAgentSessionId }
       : {}),

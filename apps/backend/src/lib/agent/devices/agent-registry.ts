@@ -25,9 +25,10 @@ export type RegisteredAgent = {
  * Who last signed one of a computer's agents in through Nuphos, one record per agent: its host
  * resets the agent before each sign-in, so it holds that account alone. The agent acts as it
  * for everyone who uses the computer, and whoever could reach the computer could reach the
- * account through it. So it ends when its signer stops managing the computer, or anyone loses
- * access to it, and the host resets the agent, which runs nothing until someone who manages
- * the computer signs it in again. See agent-sign-ins.
+ * account through it. So it ends when its signer can no longer use the computer in the team they
+ * signed in from, or stopped managing it while signing in, and the host resets the agent, which
+ * runs nothing until someone who manages the computer signs it in again. Someone else losing
+ * access leaves it: the account is not theirs. See agent-sign-ins.
  */
 export type AgentSignIn = {
   /** The agent's registryKey. */
@@ -38,7 +39,8 @@ export type AgentSignIn = {
   endedAt?: Date
 }
 
-/** Who added an agent to a computer through Nuphos, and when; only those agents have one. */
+/** Who added an agent to a computer through Nuphos, and when; only those agents have one. The
+ *  Custom ACP, which has no instance id, is `custom` here. */
 export type AgentAddition = { instanceId: string; userId: string; at: Date }
 
 export const registryKey = (agent: Pick<RegisteredAgent, 'provider' | 'instanceId'>) =>
@@ -140,11 +142,13 @@ export function reportedAgents(status: LocalRuntimeStatus | undefined): Register
     }))
 }
 
-/** What a status report changes that is worth writing at once: the agents it registers,
- *  and any agent being added or installed, which streams and its sign-in find while it installs. */
+/** What a status report changes that is worth writing at once: the agents it registers, its
+ *  own that it lists (one removed while it starts is in no other part), and any agent being added
+ *  or installed, which streams and its sign-in find while it installs. */
 export function reportedAgentsKey(status: LocalRuntimeStatus): string {
   return JSON.stringify([
     reportedAgents(status),
+    status.agentInventory,
     statusAgents(status).map((agent) => [
       agent.instanceId ?? agent.provider,
       agent.state,
@@ -239,11 +243,21 @@ export function goneAdditions(
 ): string[] {
   if (!status?.instances) return []
   const live = new Set([
-    ...registered.map((agent) => agent.instanceId),
+    ...registered.map(registryKey),
     ...status.instances.map((instance) => instance.instanceId),
   ])
 
   return additions
     .filter((entry) => !live.has(entry.instanceId) && now - entry.at.getTime() >= ADDITION_GRACE_MS)
     .map((entry) => entry.instanceId)
+}
+
+/** The agents a registry write signs in again: signed out before it, signed in after. */
+export function signedInAgents(
+  before: RegisteredAgent[],
+  after: RegisteredAgent[],
+): RegisteredAgent[] {
+  const signedOut = new Set(before.filter((agent) => agent.signedIn === false).map(registryKey))
+
+  return after.filter((agent) => agent.signedIn === true && signedOut.has(registryKey(agent)))
 }

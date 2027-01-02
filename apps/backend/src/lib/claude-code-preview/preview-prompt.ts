@@ -16,9 +16,9 @@ import { parseLocalRuntimeId } from '@/lib/agent/devices/local-runtime/address'
 import { runtimePresenceStore } from '@/lib/agent/devices/local-runtime/presence'
 import { getAgentDevice } from '@/lib/agent/devices/store'
 import { getSystemPrompt } from '@/lib/agent/system-prompt'
-import { COMPUTER_CARDS } from '@/lib/agent/tools-skilled/decision-tools'
 import { isUnnamedTask } from '@/lib/agent/title-fallback'
 import { turnPending } from '@/lib/agent/todos'
+import { COMPUTER_CARDS } from '@/lib/agent/tools-skilled/decision-tools'
 import { generateContextPrompt, parseUrlContext } from '@/lib/agent/url-context'
 import { loadInstructionsBlock } from '@/lib/instructions/prompt'
 import { teamCapabilities } from '@/lib/team-encryption'
@@ -44,6 +44,7 @@ import { getAgentCredentialAccess } from '@/routes/agent-sessions/shared'
 import { previewChannelPromptSection } from './preview-channels'
 import { channelsLine, channelsOf } from './preview-prompt-channels'
 import {
+  BACKGROUND_MONITOR_NOTE,
   CODEX_WORKSPACE_NOTE,
   CREDENTIAL_HANDLING_NOTE,
   TOOL_MEMORY_BUDGET_NOTE,
@@ -73,7 +74,7 @@ const runtimeNote = (where: string) =>
     '- Provider skills contain semantic setup scripts. In this native runtime their canonical path is `.claude/skills/<name>/scripts` (a `skills` compatibility link is also present). The runtime supplies a conversation-scoped NUPHOS_TOKEN compatibility credential automatically. Do not inspect, print, copy, or search for that token.',
     '- This is a conversation principal rather than a general user session, but it is accepted by the ordinary `/teams/...` APIs. The backend applies this conversation’s team and credential selection automatically. A 403 means that operation or resource is outside the conversation’s capabilities; do not test or search for another token.',
     '- `nuphos-credentials`: use `list_credentials` to refresh the live selection. Use `get_credential` only when a provider skill has no setup script; never put a returned secret on a command line. Selection is per conversation: a credential under `notSelected` is bound to the team but not enabled here. When a task needs one that is not selected or not connected, call `request_user_decision` with category `integration` and its provider in `providers` (for the member\'s own credential, provider `personal`, its (provider, id) pair in `credentials` instead, e.g. `{provider: "personal", id: "github"}`), rather than reporting it missing; in the Desktop app the user connects or selects it from a card below your message. Once it is selected, by the user or by a parent agent, the question is answered and a new message tells you to continue. Never ask in a free-text question to tick a credential in the picker.',
-    '- `nuphos-tools`: host-control operations such as decisions, local Desktop actions, team-skill authoring, memory, charts, and channel replies. Nuphos Dashboards, architecture diagrams, triggers, one-shot schedules, databases, knowledge, and instructions use their native skills and canonical Nuphos REST APIs.',
+    '- `nuphos-tools`: host-control operations such as decisions, local Desktop actions, team-skill authoring, memory, charts, and channel replies. Architecture diagrams, triggers, one-shot schedules, databases, knowledge, and instructions use their native skills and canonical Nuphos REST APIs.',
     '- When progress needs an answer only the user can provide, call `nuphos-tools.request_user_decision` with the question as one short line, its context in `body`, and optional choices. You need not end the turn: continue with work that does not depend on the answer, which arrives as a new message. This registers a question in the Needs your input panel, where the user can reply to each agent separately. A question written only in chat, a channel post or a thread reply is not registered there, so ask every choice, approval or missing piece of information with this tool, wherever you are talking, and say at most one short sentence pointing to the card. Use the same tool for every agent provider; do not ask for routine choices you can resolve yourself.',
   ].join('\n')
 
@@ -81,7 +82,7 @@ const runtimeNote = (where: string) =>
  * Where the agent runs. A computer's own agent is told so, or it takes the user's other
  * devices for "your computer" and reaches for local_exec there.
  */
-async function runtimeWhere(runtimeId: string | null | undefined): Promise<string> {
+async function runtimeWhere({ runtimeId, provider }: PreviewPromptArgs): Promise<string> {
   const ref = runtimeId ? parseLocalRuntimeId(runtimeId) : undefined
   const [device, presence] = ref
     ? await Promise.all([
@@ -112,27 +113,21 @@ async function runtimeWhere(runtimeId: string | null | undefined): Promise<strin
         : '; this computer has no screen to hand over: for a sign-in or human check only the user can do, open it on another computer selected for this conversation that has one and hand it over with a request_user_decision `computer` card, its deviceId in `device`; with none, ask for what they can type with a `credential` card, or tell them plainly it cannot be shown to them'
 
   const card = COMPUTER_CARDS
-    ? '; a sign-in or human check only the user can do is handed to them with a request_user_decision `computer` card for the computer its page is open on, this desktop or another'
+    ? '; when they ask to see or operate this computer’s screen, or a sign-in or human check only they can do comes up, hand it to them with a request_user_decision `computer` card'
     : ''
   const machineNote = device.box
     ? '; ignore MACHINE.md’s notes about display :1 and an instabox dashboard'
     : ''
-  const desktopTools = ownDesktop
-    ? ` and the \`nuphos-desktop\` tools for this computer’s desktop (the user watches it in Nuphos; a page or website the user asks to open, or "a browser", goes to local_browser, the Nuphos browser, shown to them with its show action; use this desktop’s Web Browser launcher, with get_app_state and click and not the shell, only when they ask for this desktop or local_browser cannot run${card}${machineNote})`
-    : ''
+  // The runtimes that are given the desktop tools (adapter-patches.mjs).
+  const drivesDesktop = ['claude-code', 'codex', 'opencode'].includes(provider ?? 'claude-code')
+  const desktopTools = !ownDesktop
+    ? ' are there'
+    : drivesDesktop
+      ? ` and the \`nuphos-desktop\` tools operate this computer (deviceId ${safePromptField(device.deviceId)}) and its desktop (the user can watch it in Nuphos, but not local_browser’s headless tabs, so a page they need to see or use goes in this desktop’s Web Browser, opened with get_app_state and click, not the shell; if those tools are not in your list, say they are not available in this conversation and use local_browser for pages only you need${card}${machineNote})`
+      : ` and desktop (deviceId ${safePromptField(device.deviceId)}, which the user can watch in Nuphos${card}${machineNote}) are there`
 
-  return `on ${safePromptField(device.label)}, the computer this conversation runs on: your shell, files${desktopTools} are there${handOver}, and local_exec is for the user's other devices, only when they ask for one`
+  return `on ${safePromptField(device.label)}, ${device.box ? 'your cloud computer, which' : 'the computer'} this conversation runs on: your shell, files${desktopTools}${handOver}, and local_exec is for the user's other devices, only when they ask for one`
 }
-
-const DASHBOARDS_RUNTIME_NOTE =
-  'For Nuphos Dashboards work (the Dashboards page of script-driven panels, not Grafana), use Claude Code’s native `nuphos-dashboards` skill FIRST, then build or update the dashboard through its API script exactly as that skill instructs.'
-
-const BACKGROUND_MONITOR_NOTE = [
-  '## Background monitoring',
-  '',
-  'Nothing you leave running inside this process survives it. The runtime process is replaced routinely — on an update, restart, or idle timeout — and every background task, watcher, monitor, and open shell goes with it. Nobody re-arms them and no wakeup arrives, so a turn that ends "I am watching this in the background" ends with nothing watching.',
-  'A terminal tool returning a running process/session ID or an external API accepting async work (for example, returning a pending or queued status) does not register a durable monitor or future wakeup. Do not use shell &, nohup, or disown as a substitute for runtime-managed work.',
-].join('\n')
 
 async function urlContextSection(currentUrl: string | null | undefined): Promise<string | null> {
   if (!currentUrl) return null
@@ -262,7 +257,7 @@ export async function buildPreviewSystemPrompt(args: PreviewPromptArgs): Promise
       permissionWall: '',
     })),
     loadInstructionsBlock(args.teamId, args.userId, args.sessionId),
-    runtimeWhere(args.runtimeId).catch(() => 'inside the team sandbox'),
+    runtimeWhere(args).catch(() => 'inside the team sandbox'),
     team
       .then(({ serverTitles }) => (serverTitles ? taskNameSection(args.sessionId) : null))
       .catch(() => null),
@@ -287,7 +282,6 @@ export async function buildPreviewSystemPrompt(args: PreviewPromptArgs): Promise
     nativeText(cloudAccess.permissionWall),
     TOOL_MEMORY_BUDGET_NOTE,
     buildTurnRulesMessage(),
-    nativeText(DASHBOARDS_RUNTIME_NOTE),
     BACKGROUND_MONITOR_NOTE,
     taskName,
     channels,

@@ -9,6 +9,7 @@ enum LocalAgentTests {
         readsDevicesFromTheCatalog()
         groupsOwnComputersApartFromCloud()
         listsAnOfflineComputerLastAsOneRow()
+        leavesOutARuntimeReportedSignedOut()
         saysAnAbsentAgentIsUnavailableNotOffline()
         describesAComputersAgent()
         saysWhereToSignInBeyondTheComputer()
@@ -23,6 +24,7 @@ enum LocalAgentTests {
         tintsUsageFromEightyAndNinetyFive()
         saysWhenUsageResets()
         namesTheFamilyAntigravityMeters()
+        showsTheFamilyTheModelDrawsOn()
         neverWrapsUsageInsideTheTime()
         print("Local agents passed")
     }
@@ -79,7 +81,7 @@ enum LocalAgentTests {
         if RuntimeInstance.devicesToRead(runtime, runtimes: store.runtimes, error: nil) != nil {
             await store.loadAgentDevices(metrics: false)
         }
-        let ask = ChatRow.failed.signInAsk(error: AgentChatAPI.Conflict.runtimeLoginRequired.errorDescription, runtimeId: runtime,
+        let ask = ChatRow.failed(error: AgentChatAPI.Conflict.runtimeLoginRequired.errorDescription).signInAsk(error: AgentChatAPI.Conflict.runtimeLoginRequired.errorDescription, runtimeId: runtime,
                                            runtimes: store.runtimes, devices: store.agentDevicesLoaded ? store.agentDevices : nil,
                                            isAdministrator: false)
         #expect(ask == nil, "Someone who manages the computer signs it in")
@@ -112,7 +114,7 @@ enum LocalAgentTests {
         let runtimes = [RuntimeInstance(id: runtime, provider: .claudeCode, label: "Claude Code", status: .active, kind: "local",
                                         local: .init(ownerUserId: "u2", deviceId: "dev1", deviceLabel: "Studio Mac", signedIn: false))]
         func ask(_ access: String, error: String? = AgentChatAPI.Conflict.runtimeLoginRequired.errorDescription) -> String? {
-            ChatRow.failed.signInAsk(error: error, runtimeId: runtime, runtimes: runtimes,
+            ChatRow.failed(error: error).signInAsk(error: error, runtimeId: runtime, runtimes: runtimes,
                                      devices: [AgentDevice(deviceId: "dev1", label: "Studio Mac", access: access, box: nil, metricsStatus: nil, metrics: nil)],
                                      isAdministrator: false)
         }
@@ -243,6 +245,27 @@ enum LocalAgentTests {
         #expect(family(nil, [("Gemini · Weekly", 60)]) == nil)
     }
 
+    /// #9378: one family running out does not stop the other, so it does not hide it either.
+    private static func showsTheFamilyTheModelDrawsOn() {
+        func quota(gemini: Int, others: Int, provider: String = "antigravity") -> RuntimeQuota {
+            let windows = [("gemini-5h", "Gemini · 5-hour", gemini), ("gemini-weekly", "Gemini · Weekly", 1),
+                           ("3p-5h", "Claude & GPT · 5-hour", 2), ("3p-weekly", "Claude & GPT · Weekly", others)]
+            let body: [String: Any] = ["runtimeId": "rt", "provider": provider, "available": true,
+                                       "windows": windows.map { ["id": $0.0, "label": $0.1, "usedPercent": $0.2] }]
+            return try! JSONDecoder().decode(RuntimeQuota.self, from: JSONSerialization.data(withJSONObject: body))
+        }
+        func shown(_ quota: RuntimeQuota) -> String { "\(quota.tightestFamily ?? "") \(quota.tightest?.leftPercent ?? -1)" }
+        #expect(shown(quota(gemini: 15, others: 100).withMostLeft) == "Gemini 85")
+        #expect(shown(quota(gemini: 38, others: 12).withMostLeft) == "Claude & GPT 88")
+        #expect(shown(quota(gemini: 100, others: 100).withMostLeft) == "Gemini 0")
+        let spent = quota(gemini: 15, others: 100)
+        #expect(shown(spent.forModel("Gemini 4 Argon")) == "Gemini 85")
+        for model in ["claude-sonnet-4-6", "gpt-oss-120b"] { #expect(shown(spent.forModel(model)) == "Claude & GPT 0", "\(model)") }
+        for model in [nil, "", "default"] { #expect(shown(spent.forModel(model)) == "Claude & GPT 0", "\(model ?? "nil")") }
+        let other = quota(gemini: 15, others: 100, provider: "opencode")
+        #expect(other.forModel("gemini-3-flash").windows.count == 4 && other.withMostLeft.windows.count == 4)
+    }
+
     /// #8195: at every width that fits the time, no line breaks inside it, in the words of each language.
     private static func neverWrapsUsageInsideTheTime() {
         let font = CTFontCreateUIFontForLanguage(.system, 12, nil)!
@@ -312,11 +335,26 @@ enum LocalAgentTests {
     private static func listsAnOfflineComputerLastAsOneRow() {
         // Desktop's selectorBoxes: a computer whose agents are all offline is one row, after the rest.
         let studio = agent(#"{"id":"local_u1_studio_claude-code","provider":"claude-code","label":"Studio Mac · Claude Code","status":"active","kind":"local","local":{"ownerUserId":"u1","deviceId":"studio","deviceLabel":"Studio Mac","signedIn":true,"online":false}}"#)
-        let studioCodex = agent(#"{"id":"local_u1_studio_codex","provider":"codex","label":"Studio Mac · Codex","status":"active","kind":"local","local":{"ownerUserId":"u1","deviceId":"studio","deviceLabel":"Studio Mac","signedIn":false,"online":false}}"#)
-        let boxes = SelectorBox.picker([studio, macbook, studioCodex, cloud], devices: [])
+        let studioCodex = agent(#"{"id":"local_u1_studio_codex","provider":"codex","label":"Studio Mac · Codex","status":"active","kind":"local","local":{"ownerUserId":"u1","deviceId":"studio","deviceLabel":"Studio Mac","online":false}}"#)
+        let boxes = SelectorBox.picker([studio, macbook, studioCodex, cloud], devices: [], selectedId: nil)
         #expect(boxes.map(\.id) == ["device:mac", "runtime:rt_1", "device:studio"])
         #expect(boxes.map(\.offline) == [false, false, true])
         #expect(boxes[2].agents.count == 2)
+    }
+
+    private static func leavesOutARuntimeReportedSignedOut() {
+        func codex(_ signedIn: String) -> RuntimeInstance {
+            agent(#"{"id":"codex","provider":"codex","label":"Codex","status":"active","kind":"local","local":{"ownerUserId":"u1","deviceId":"mac","deviceLabel":"MacBook"\#(signedIn)}}"#)
+        }
+        func listed(_ signedIn: String, selectedId: String? = nil) -> [String] {
+            SelectorBox.picker([macbook, codex(signedIn), signedOut], devices: [], selectedId: selectedId).flatMap(\.agents).map(\.id)
+        }
+        #expect(listed(#","signedIn":false"#) == [macbook.id])
+        // Unknown is not signed out, and signed in again is back.
+        #expect(listed("") == [macbook.id, "codex"] && listed(#","signedIn":null"#) == [macbook.id, "codex"])
+        #expect(listed(#","signedIn":true"#) == [macbook.id, "codex"])
+        // The selected one stays, to be signed in again, and only that one.
+        #expect(listed(#","signedIn":false"#, selectedId: "codex") == [macbook.id, "codex"])
     }
 
     /// #8830: the computer is connected, so neither the chat, the picker nor removal calls it offline.
@@ -324,7 +362,7 @@ enum LocalAgentTests {
         let gone = agent(#"{"id":"local_u1_studio_grok","provider":"grok","label":"Studio Mac · Grok","status":"active","kind":"local","local":{"ownerUserId":"u1","deviceId":"studio","deviceLabel":"Studio Mac","signedIn":true,"online":false,"probeError":"Grok Build is not installed on this computer."}}"#)
         let presence = ComputerPresence.of(gone.local, devices: [])
         #expect(presence != .offline && presence != .online)
-        #expect(SelectorBox.picker([gone], devices: []).map(\.offline) == [false])
+        #expect(SelectorBox.picker([gone], devices: [], selectedId: nil).map(\.offline) == [false])
         #expect(!RuntimeRemoval.description(for: gone).contains("is offline"))
     }
 

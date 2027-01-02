@@ -1,3 +1,5 @@
+import { ObjectId } from 'mongodb'
+
 import {
   getConversationTranscriptForAgent,
   getLatestAssistantMessage,
@@ -6,12 +8,16 @@ import {
 } from '@/lib/agent/db'
 import { openInputRequests } from '@/lib/agent/db/pending-decision'
 import { transcriptTurnDiagnostics } from '@/lib/agent/db/transcript-diagnostics'
+import { decisionVersion } from '@/lib/agent/decision-version'
 import { getLiveTurn } from '@/lib/agent/live-turn'
-import { queuedAnswers } from '@/lib/agent/pending-queue'
+import { usageHeld } from '@/lib/agent/pending-message-types'
+import { listPendingUserMessages, queuedAnswers } from '@/lib/agent/pending-queue'
+import { getTransferGroup } from '@/lib/file-transfer/service'
 import { toolError, toolResult } from '@/lib/mcp/protocol'
+import { isDecisionsOnlyScope } from '@/lib/oauth/metadata'
 import { hasActiveAgentRunForSession } from '@/routes/agent'
 import { actsForPerson } from '@/routes/mcp/bot-scope'
-import { holdNote, queueHold } from '@/routes/mcp/queue-hold'
+import { holdNote } from '@/routes/mcp/queue-hold'
 import { toolAuthorizations } from '@/routes/mcp/tool-authorizations'
 import { partsToText } from '@/routes/mcp/transcript'
 
@@ -19,25 +25,62 @@ import type { AgentConversation } from '@/lib/agent/db'
 import type { ToolResult } from '@/lib/mcp/protocol'
 import type { McpCallContext } from '@/routes/mcp/types'
 
+type Attachment = { name: string; type: string | null }
+
+async function requestAttachments(
+  conversation: AgentConversation,
+  files: string[] | undefined,
+): Promise<Attachment[]> {
+  if (!files?.length || !conversation.teamId) return []
+  if (!ObjectId.isValid(conversation.teamId))
+    return files.map((groupId) => ({ name: groupId, type: null }))
+  const scope = {
+    teamId: new ObjectId(conversation.teamId),
+    userId: conversation.userId,
+    sessionId: conversation.sessionId,
+  }
+  const groups = await Promise.all(
+    files.map(async (groupId) => {
+      try {
+        const group = await getTransferGroup(scope, groupId)
+
+        return group.files.map((file) => ({
+          name: file.fileName,
+          type: file.contentType ?? null,
+        }))
+      } catch {
+        return [{ name: groupId, type: null }]
+      }
+    }),
+  )
+
+  return groups.flat()
+}
+
 /** The questions a session waits on a person for, but those an answer already on its way settles. */
 export async function openRequests(conversation: AgentConversation) {
   const answering = new Set(
     (await queuedAnswers(conversation.userId, conversation.sessionId)).keys(),
   )
 
-  return openInputRequests(conversation, answering).map((request) => ({
-    request_id: request.id,
-    category: request.category,
-    question: request.question,
-    ...(request.body ? { body: request.body } : {}),
-    ...(request.options ? { options: request.options } : {}),
-    asked_at: new Date(request.askedAt).toISOString(),
-  }))
+  return Promise.all(
+    openInputRequests(conversation, answering).map(async (request) => ({
+      request_id: request.id,
+      category: request.category,
+      question: request.question,
+      ...(request.body ? { body: request.body } : {}),
+      ...(request.options ? { options: request.options } : {}),
+      multi_select: request.multiSelect === true,
+      attachments: await requestAttachments(conversation, request.files),
+      version: decisionVersion(request),
+      asked_at: new Date(request.askedAt).toISOString(),
+    })),
+  )
 }
 
 export async function nuphosCheck(
   args: Record<string, unknown>,
-  ctx: Pick<McpCallContext, 'userId' | 'cliToken'>,
+  ctx: Pick<McpCallContext, 'userId' | 'cliToken' | 'scopes'>,
 ): Promise<ToolResult> {
   const sessionId =
     typeof args.session_id === 'string' && args.session_id.trim() ? args.session_id.trim() : ''
@@ -52,8 +95,14 @@ export async function nuphosCheck(
   const running = await hasActiveAgentRunForSession(conversation.userId, sessionId)
   const live = running ? await getLiveTurn(conversation.userId, sessionId) : null
   // A tool call waits for approval only while its turn runs, and only its person decides it.
+  // The decisions scope covers open questions only, never tool approvals: filtering
+  // them out here also keeps the status consistent. A turn whose only wait is an
+  // approval therefore reads as `running` under `decisions`, not `waiting_for_input`.
+  const decisionsOnly = isDecisionsOnlyScope(ctx.scopes?.join(' '))
   const approvals =
-    running && !actsForPerson(ctx) ? await toolAuthorizations(sessionId, ctx.userId, live) : []
+    running && !actsForPerson(ctx) && !decisionsOnly
+      ? await toolAuthorizations(sessionId, ctx.userId, live)
+      : []
   const requests = [...(await openRequests(conversation)), ...approvals]
   const page =
     typeof args.from_index === 'number'
@@ -95,16 +144,25 @@ export async function nuphosCheck(
   if (requests.length) {
     return toolResult({ status: 'waiting_for_input', ...details, answer: answer ?? '' })
   }
-  // Queued behind a usage limit: no turn runs, but it continues once the limit resets.
-  // An open question still comes first: that is what the caller can act on.
-  const held = await queueHold(conversation.userId, sessionId)
+  // A queued prompt has no turn yet, and neither has a queue waiting out a usage limit: the
+  // last reply is not its answer. An open question comes first: the caller can act on that.
+  // A teammate's prompt is not counted: the owner's queue never takes it, so it would not end.
+  const queue = await listPendingUserMessages(conversation.userId, sessionId)
+  const held = usageHeld(queue[0])
 
-  if (held) {
+  const asked = queue.some(
+    ({ source, actorUserId = conversation.userId }) =>
+      source === 'mcp' && actorUserId === conversation.userId,
+  )
+
+  if (held || asked) {
     return toolResult({
       status: 'running',
       ...details,
-      held,
-      progress: { message: `No turn is running.${holdNote(held)}` },
+      ...(held ? { held } : {}),
+      progress: {
+        message: `No turn is running.${held ? holdNote(held) : ' A prompt is queued and runs when the session starts its next turn.'}`,
+      },
     })
   }
   if (interrupted) {

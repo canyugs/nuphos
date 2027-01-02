@@ -42,21 +42,9 @@ export function BotStartIntro({
     <section ref={intro} className="t-stagger t-bot-start w-full pb-1">
       <Line index={0}>
         <div aria-hidden className="mb-7 flex h-[88px] items-end gap-3">
-          <BotAvatarImage
-            looping={visible}
-            file="01-vermeer-girl.svg"
-            className="size-[72px] object-contain"
-          />
-          <BotAvatarImage
-            looping={visible}
-            file="07-ada.svg"
-            className="mb-3 size-[80px] object-contain"
-          />
-          <BotAvatarImage
-            looping={visible}
-            file="03-mona-lisa.svg"
-            className="size-[72px] object-contain"
-          />
+          <BotAvatarImage file="01-vermeer-girl.svg" className="size-[72px] object-contain" />
+          <BotAvatarImage file="07-ada.svg" className="mb-3 size-[80px] object-contain" />
+          <BotAvatarImage file="03-mona-lisa.svg" className="size-[72px] object-contain" />
         </div>
       </Line>
       <Line index={1}>
@@ -81,7 +69,7 @@ export function BotStartIntro({
           </Button>
           <Button variant="secondary" onClick={onImport}>
             <Upload className="size-4" strokeWidth={1.8} />
-            {t('Import from Grok Bot')}
+            {t('Import from another app')}
           </Button>
         </div>
       </Line>

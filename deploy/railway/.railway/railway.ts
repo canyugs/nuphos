@@ -52,7 +52,7 @@ export default defineRailway(() => {
     },
   })
   const backend = service('backend', {
-    source: image('ghcr.io/nuphos/backend:v0.208.5'),
+    source: image('ghcr.io/nuphos/backend:v0.215.0'),
     replicas: { 'us-west2': 1 },
     deploy: { restartPolicyType: 'ALWAYS' },
     healthcheck: '/health/ready',
@@ -83,11 +83,12 @@ export default defineRailway(() => {
       }),
       // Optional: without a key, live voice calls in Desktop, iOS and Android are off.
       ...(optional('GEMINI_API_KEY') && { GEMINI_API_KEY: required('GEMINI_API_KEY') }),
-      ...(optional('VOICE_CALL_MONTHLY_MINUTES') && {
-        VOICE_CALL_MONTHLY_MINUTES: required('VOICE_CALL_MONTHLY_MINUTES'),
-      }),
       // Optional: without a key, voice input in the mobile apps is off.
       ...(optional('OPENAI_API_KEY') && { OPENAI_API_KEY: required('OPENAI_API_KEY') }),
+      // Optional: a service that decides who may use voice and meetings; without it, every team may.
+      ...(optional('NUPHOS_ENTITLEMENTS_URL') && {
+        NUPHOS_ENTITLEMENTS_URL: required('NUPHOS_ENTITLEMENTS_URL'),
+      }),
       // Optional: when Claude Code compacts, in tokens; 200000 when unset.
       ...(optional('CLAUDE_CODE_AUTO_COMPACT_WINDOW') && {
         CLAUDE_CODE_AUTO_COMPACT_WINDOW: required('CLAUDE_CODE_AUTO_COMPACT_WINDOW'),

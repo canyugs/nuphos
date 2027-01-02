@@ -1,3 +1,6 @@
+import { learn } from '../vault/conversation'
+import { sealOlder } from '../vault/older'
+
 import { call } from './client'
 
 import type { AgentProvider } from '../../src/types/runtime'
@@ -21,6 +24,7 @@ export type Team = {
   billing?: TeamBillingSummary
   /** Free Boxes the cleanup deleted, newest last. */
   freeBoxesDeleted?: { deviceId: string; at: string }[]
+  encryption?: { state: string }
 }
 
 export type DiscoverableTeam = {
@@ -74,11 +78,12 @@ export type SidebarFavoritesSnapshot = {
 }
 
 export async function listTeams(): Promise<Team[]> {
-  // Team discovery is the desktop bootstrap gate. The shared development
-  // Mongo replica can take well over the global 15s request budget while its
-  // Tailscale path is relayed, so let the backend finish instead of leaving the
-  // entire app on an opaque IPC timeout screen.
+  // Team discovery is the desktop bootstrap gate. The shared development Mongo replica can take well
+  // over the global 15s request budget while its Tailscale path is relayed, so let the backend finish
+  // instead of leaving the entire app on an opaque IPC timeout screen.
   const data = await call<{ teams: Team[] }>('GET', '/teams', undefined, { timeoutMs: 60_000 })
+
+  for (const team of data.teams ?? []) if (learn(team)) void sealOlder(team.id)
 
   return data.teams ?? []
 }

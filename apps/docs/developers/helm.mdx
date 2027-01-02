@@ -146,6 +146,9 @@ kubectl -n nuphos create secret generic nuphos-mongo \
   --from-literal=MONGODB_URI='mongodb+srv://nuphos:<password>@mongo.example.com/nuphos?tls=true'
 ```
 
+Your own MongoDB must be a replica set, because the backend uses transactions. A
+single-member replica set is enough.
+
 When you set `secrets.existingSecret`, the chart creates no Secret of its own
 and reads these keys from yours:
 
@@ -248,9 +251,12 @@ Some notes on each part:
 - **S3 storage.** Any S3-compatible service works, such as Amazon S3,
   Cloudflare R2 or MinIO. Create the three buckets before you install. Create
   the journal bucket with Object Lock turned on, because the backend writes to
-  it with retention. With storage off, the chart renders no storage Ingress, so
-  `storage.url` must already be public. Set `storage.endpoint` when the backend
-  should reach storage at another address, such as an in-cluster one.
+  it with retention. On the file transfers bucket, add a lifecycle rule that
+  deletes objects under `transfers/` after 1 day, because files in a chat last
+  24 hours. The bundled RustFS sets this rule itself. With storage off, the
+  chart renders no storage Ingress, so `storage.url` must already be public. Set
+  `storage.endpoint` when the backend should reach storage at another address,
+  such as an in-cluster one.
 - **TLS and Ingress.** With storage off, the TLS entry needs only the backend
   name. Agent replies stream over WebSockets, so raise the proxy timeouts as
   shown. Bot bundles can be up to 100 MB, which is why the body size is `100m`.
@@ -520,7 +526,7 @@ or Feishu and enters it in Nuphos. In that app, set the event request URL to
 `https://api.example.com/lark/events/<app-id>`, set an Encrypt Key, and
 subscribe to `im.message.receive_v1`, `im.chat.member.bot.added_v1` and
 `im.chat.member.bot.deleted_v1`. The app needs at least `im:message:send_as_bot`,
-`im:resource` and `contact:read`.
+`im:message:readonly`, `im:resource` and `contact:read`.
 
 On the server, set `LARK_TOKEN_ENCRYPTION_KEY` to an encryption key. It falls
 back to `LINEAR_TOKEN_ENCRYPTION_KEY`.
@@ -597,7 +603,6 @@ These are the settings you're most likely to change. Each one is documented in
 | `backend.extraVolumes`, `backend.extraVolumeMounts` | `[]` | Extra files, such as a CA bundle for your database |
 | `backend.resources` | 250m CPU, 512Mi memory | Pod size. `nodeSelector`, `tolerations` and `affinity` place the pod. |
 | `voice.geminiApiKey` | none | The Gemini API key for live voice calls. Without it, live voice calls are off. With `secrets.existingSecret`, put `GEMINI_API_KEY` there instead. |
-| `voice.monthlyMinutes` | none, no limit | The voice minutes each team may use per month. See [Voice minutes](/billing#voice-minutes). |
 | `voice.openaiApiKey` | none | The OpenAI API key for voice input in the mobile apps. Without it, voice input is off. With `secrets.existingSecret`, put `OPENAI_API_KEY` there instead. |
 | `webrtc.stunUrls` | `[]` | STUN servers, such as `stun:turn.example.com:3478`. With these or a TURN relay, desktops connect to their viewers peer to peer over WebRTC, and stay on the WebSocket stream when it cannot connect. |
 | `webrtc.turnUrls` | `[]` | TURN relay addresses, such as `turn:turn.example.com:3478?transport=udp`. The chart runs no relay: run coturn on a host your viewers and computers can reach. |
@@ -722,6 +727,24 @@ are missing and the upgrade fails.
 
 Before you upgrade, read the notes for each chart version you skip in the
 [chart README](https://github.com/nuphos/nuphos/blob/main/deploy/helm/README.md#upgrading-the-chart).
+
+### Converting Dashboards
+
+Boards replaced Dashboards. No page shows a Dashboard anymore, so one that was
+never converted keeps its data but nobody can open it: its old link says the
+Board was deleted or is no longer shared, its panels are gone from Home, and its
+scheduled refreshes and alerts stop.
+
+Convert them after upgrading, or before on 0.214. If you run a release older than
+0.214, upgrade to 0.214 first. Run the script without `--apply` to see what it
+would do, back up MongoDB, then run it with `--apply`:
+
+```bash
+kubectl -n nuphos exec deploy/nuphos-backend -- bun run scripts/convert-dashboards-to-boards.ts
+kubectl -n nuphos exec deploy/nuphos-backend -- bun run scripts/convert-dashboards-to-boards.ts --apply
+```
+
+Empty Dashboards and ones with more than 25 panels are left as they are.
 
 ### Upgrading to 0.6.0
 

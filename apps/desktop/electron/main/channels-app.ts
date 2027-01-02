@@ -189,6 +189,7 @@ export const appChannels = {
       teamId: string
       runtimeId: string
       agentRuntime: AgentProvider
+      permissionMode: 'auto' | 'bypass'
       withChildren?: boolean
     },
   ) => importLocalSession(args),
@@ -270,3 +271,5 @@ export const appChannels = {
 ipcMain.on('app:apiUrlSync', (event) => {
   event.returnValue = apiUrl()
 })
+
+ipcMain.handle('app:region', () => app.getLocaleCountryCode())

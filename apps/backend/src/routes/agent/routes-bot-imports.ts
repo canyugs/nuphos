@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { Hono } from 'hono'
 
+import { fullAccessFrom } from '@/lib/agent/auto-mode/start-mode'
 import { withBotImportAdmission } from '@/lib/agent/bot-import/admission'
 import { applyImportBatch, assertImportSelection } from '@/lib/agent/bot-import/batch'
 import { BUNDLE_LIMITS } from '@/lib/agent/bot-import/manifest'
@@ -92,14 +93,20 @@ async function ownerOf(
   return { userId, teamId, runtimeId, agentRuntime }
 }
 
-botImportRoutes.handle('agent.botImports.exportSkill.list', async (c) => {
-  const content = await readFile(
-    join(getBuiltinSkillsDirectory(), 'grok-bot-export', 'SKILL.md'),
-    'utf8',
-  )
+async function exportSkill(c: Context<{ Variables: AuthVariables }>, skill: string) {
+  const content = await readFile(join(getBuiltinSkillsDirectory(), skill, 'SKILL.md'), 'utf8')
 
   return c.text(content, 200, { 'content-disposition': 'attachment; filename="SKILL.md"' })
-})
+}
+
+botImportRoutes.handle('agent.botImports.exportSkill.list', (c) =>
+  exportSkill(c, 'grok-bot-export'),
+)
+
+// Its own path: an older server answers 404 here, where a query it ignores would hand out Grok's.
+botImportRoutes.handle('agent.botImports.orcaExportSkill.list', (c) =>
+  exportSkill(c, 'orca-bot-export'),
+)
 
 botImportRoutes.handle('agent.botImports.preview.create', (c) =>
   withBotImportAdmission(async () => {
@@ -168,7 +175,12 @@ botImportRoutes.handle('agent.botImports.apply.create', (c) =>
         enableSchedules: parsed.data.enableSchedules,
       })
       const archive = await readStagedBotBundle(claimed.batch)
-      const operations = importOperations(claimed.batch, archive, claimed.save)
+      const operations = importOperations(
+        claimed.batch,
+        archive,
+        claimed.save,
+        fullAccessFrom(c.get('principal')),
+      )
 
       await applyImportBatch(claimed.batch, owner, parsed.data, operations)
 

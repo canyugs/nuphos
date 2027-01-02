@@ -64,6 +64,7 @@ enum SSEClient {
                     guard (200..<300).contains(http.statusCode) else {
                         var text = Data()
                         for try await chunk in body.chunks { text += chunk; if text.count > 4000 { break } }
+                        await TeamTextTransport.checkNotice(http.statusCode, text)
                         let message = String(decoding: text, as: UTF8.self)
                         throw Failure.badStatus(http.statusCode, body: message.isEmpty ? nil : message)
                     }
@@ -105,7 +106,7 @@ enum SSEClient {
                     func deliver(_ event: SSEEvent) async throws {
                         frames.touch()
                         var event = event
-                        if event.data.contains(TeamText.mark) {
+                        if event.data.contains(TeamText.mark) || event.data.contains(TeamText.unreadable) {
                             // It may wait for the person to unlock, which is no quiet connection.
                             activity.pause()
                             frames.pause()

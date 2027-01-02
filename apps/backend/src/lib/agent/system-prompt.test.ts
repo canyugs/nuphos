@@ -105,11 +105,17 @@ describe('vendored prompt files', () => {
     expect(prompt).toContain('save it as a personal Instruction with the `instructions` skill')
   })
 
+  // A Bot told to save every rule as a personal Instruction loads it into all conversations (#9676).
+  it('leaves where a Bot saves a rule to its identity block', async () => {
+    const { prompt } = await getSystemPrompt('en', { memory: false })
+
+    expect(prompt).toContain('when you have a `<nuphos_bot_identity>` block, it says where')
+  })
+
   it('keeps base prompt positioning neutral and leaves cloud/K8s guidance to conditional injection', async () => {
     const { prompt } = await getSystemPrompt('en')
 
     expect(prompt).toContain('# Never self-limit')
-    expect(prompt).not.toContain('# Nuphos ≠ Zeabur')
     expect(prompt).not.toContain('Kubernetes access has its own setup')
     expect(prompt).not.toContain('git, gh, aws, gcloud, kubectl, helm')
     expect(prompt).not.toContain("team's workspace")

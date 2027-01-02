@@ -63,6 +63,7 @@ export const agentApi = {
     teamId: string
     runtimeId: string
     agentRuntime: AgentProvider
+    permissionMode: 'auto' | 'bypass'
     withChildren?: boolean
   }) => ipcRenderer.invoke('agent:importLocalSession', args),
   agentSetSessionConfig: (
@@ -124,7 +125,6 @@ export const agentApi = {
       hetznerAccountIds: string[]
       betterStackIntegrationIds: string[]
       tailscaleClientIds: string[]
-      zeaburIds: string[]
     }
   }) => ipcRenderer.invoke('agent:updateConversationCredentials', args),
   agentSyncConversationTranscript: (args: {

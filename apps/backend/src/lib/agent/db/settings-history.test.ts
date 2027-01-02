@@ -8,10 +8,12 @@ import { useDb } from '@/lib/test/doubles/db'
 import { portabilityDb } from '@/lib/test/runtime-portability-db'
 
 import {
+  forgetConversationPreviewSession,
   setConversationPreviewAttachment,
   stampConversationRuntimeInstance,
 } from './conversations-runtime'
 import { updateConversationSettings } from './settings-history'
+import { currentPick } from '../thread-runtime'
 
 import type { SettingsChange } from './settings-history'
 import type { SessionConfigOption } from '@/lib/claude-code-preview/session-config-options'
@@ -238,4 +240,116 @@ test('the history is never cut, however long it grows', async () => {
 
   expect(history()).toHaveLength(250)
   expect(history()?.[0]?.model?.from?.value).toBe('m0')
+})
+
+// What a Claude Code refusal fallback leaves behind: the session reports another model (#9577).
+const fellBack = async () => {
+  conversation(attached(undefined, { model: 'sol' }))
+  await storeSessionConfig('c', 't', 's', options('astra', 'low'), {
+    actorId: 'system',
+    via: 'runtime_reported',
+  })
+}
+const picked = () => currentPick(stored() as never).model
+
+test('a model the runtime switched to stays with its session, not with new Tasks', async () => {
+  await fellBack()
+
+  expect(picked()).toBe('sol')
+  expect(history()?.at(-1)).toMatchObject({ model: { from: { value: 'sol' } } })
+})
+
+test('a lost session that had fallen back is replaced by one on the picked model', async () => {
+  await fellBack()
+  await forgetConversationPreviewSession('c', 't', 's', { model: 'astra', effort: 'low' })
+
+  expect(stored().initialSessionConfig).toEqual({ model: 'sol', effort: 'low' })
+})
+
+test('a person’s later pick replaces the one kept through a fallback', async () => {
+  await fellBack()
+  await storeSessionConfig('c', 't', 's', options('vega', 'low'), {
+    actorId: 'owner',
+    via: 'picker',
+  })
+
+  expect(picked()).toBe('vega')
+})
+
+// Claude Code takes the effort level away when the fallback model has no such level (#9592).
+const fellBackWithoutEffort = async () => {
+  conversation(attached(undefined, { model: 'sol', effort: 'xhigh' }))
+  await storeSessionConfig('c', 't', 's', options('astra', 'default'), {
+    actorId: 'system',
+    via: 'runtime_reported',
+  })
+}
+
+test('an effort level a fallback took away stays picked', async () => {
+  await fellBackWithoutEffort()
+
+  expect(currentPick(stored() as never)).toMatchObject({ model: 'sol', effort: 'xhigh' })
+})
+
+test('an effort level a person picked after a fallback replaces the earlier one', async () => {
+  await fellBackWithoutEffort()
+  await storeSessionConfig('c', 't', 's', options('astra', 'low'), {
+    actorId: 'owner',
+    via: 'picker',
+  })
+
+  expect(currentPick(stored() as never)).toMatchObject({ model: 'sol', effort: 'low' })
+})
+
+// A fallback can take the effort level away; going back to the model brings it back.
+const fellBackFromMedium = async () => {
+  conversation(attached(undefined, { model: 'sol', effort: 'medium' }))
+  await storeSessionConfig('c', 't', 's', options('astra', 'low'), {
+    actorId: 'system',
+    via: 'runtime_reported',
+  })
+}
+
+test('picking the model a fallback left brings back its effort level', async () => {
+  await fellBackFromMedium()
+  const brought = await storeSessionConfig('c', 't', 's', options('sol', 'low'), {
+    actorId: 'owner',
+    via: 'picker',
+  })
+
+  expect(brought).toBe('medium')
+  expect(stored().claudeCodePreview).toMatchObject({ pendingSessionConfig: { effort: 'medium' } })
+  expect(currentPick(stored() as never)).toMatchObject({ model: 'sol', effort: 'medium' })
+  expect(history()?.at(-1)).toMatchObject({
+    actorId: 'owner',
+    model: { to: { value: 'sol' } },
+  })
+})
+
+test('an effort level picked on the fallback model stays when the model is picked back', async () => {
+  await fellBackFromMedium()
+  await storeSessionConfig('c', 't', 's', options('astra', 'medium'), {
+    actorId: 'owner',
+    via: 'picker',
+  })
+  await storeSessionConfig('c', 't', 's', options('astra', 'low'), {
+    actorId: 'owner',
+    via: 'picker',
+  })
+  await storeSessionConfig('c', 't', 's', options('sol', 'low'), {
+    actorId: 'owner',
+    via: 'picker',
+  })
+
+  expect(currentPick(stored() as never)).toMatchObject({ model: 'sol', effort: 'low' })
+})
+
+test('the runtime reporting the picked model again changes no effort level', async () => {
+  await fellBackFromMedium()
+  await storeSessionConfig('c', 't', 's', options('sol', 'low'), {
+    actorId: 'system',
+    via: 'runtime_reported',
+  })
+
+  expect(stored().claudeCodePreview).not.toHaveProperty('pendingSessionConfig')
 })

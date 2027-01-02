@@ -3,12 +3,13 @@ import { createHash } from 'node:crypto'
 import { config } from '@/config'
 import { collectSkillFiles } from '@/lib/agent/skill-store/inject'
 import { mergedSkillsFingerprint, resolveSkillsDirectory } from '@/lib/agent/skill-store/merge'
+import { refreshScope } from '@/lib/agent/skill-store/refresh'
 import { safeJoinUnder } from '@/lib/agent/skill-store/safe-path'
 import { botSkillsScope, personalSkillsScope } from '@/lib/agent/skill-store/service'
 import {
-  getScopeCacheDir,
   getScopeSyncRevision,
   isSkillsStoreConfigured,
+  readScopeCache,
   syncScope,
 } from '@/lib/agent/skill-store/sync'
 import { byCodeUnit } from '@/lib/agent/sort-order'
@@ -77,9 +78,10 @@ export type NativeSkillBundle = { revision: string; files: NativeSkillFile[] }
 export type SkillBundle = { revision: string; read: () => Promise<NativeSkillBundle> }
 
 const revisions = new Map<string, { inputs: string; revision: string }>()
+const reading = new Map<string, Promise<NativeSkillBundle>>()
 
 async function bundleOf(key: string, inputs: string, directory: string): Promise<SkillBundle> {
-  const read = async () => {
+  const readTree = async () => {
     const files = nativeSkillFiles(await collectSkillFiles(directory)).toSorted((a, b) =>
       byCodeUnit(a.path, b.path),
     )
@@ -88,6 +90,18 @@ async function bundleOf(key: string, inputs: string, directory: string): Promise
     revisions.set(key, { inputs, revision: bundle.revision })
 
     return bundle
+  }
+  // Every runtime of a team asks at once after a change: they share one read of the tree.
+  const read = () => {
+    const id = JSON.stringify([key, inputs])
+    let running = reading.get(id)
+
+    if (!running) {
+      running = readTree().finally(() => reading.delete(id))
+      reading.set(id, running)
+    }
+
+    return running
   }
   const known = revisions.get(key)
 
@@ -179,19 +193,18 @@ async function scopeBundle(scope: string): Promise<SkillBundle> {
 async function syncWithin(scope: string, maxWaitMs?: number): Promise<void> {
   if (!isSkillsStoreConfigured()) return
   try {
-    const synced = syncScope(scope)
-
-    // The sync goes on after the wait. The race also takes its later failure.
-    await (maxWaitMs === undefined ? synced : Promise.race([synced, Bun.sleep(maxWaitMs)]))
+    // With `maxWaitMs` the caller does not wait for a first sync either. The sync goes on
+    // after the wait, and the race also takes its later failure.
+    await (maxWaitMs === undefined
+      ? refreshScope(scope)
+      : Promise.race([syncScope(scope), Bun.sleep(maxWaitMs)]))
   } catch {
     // Serve the last cached revision when the store is transiently unavailable.
   }
 }
 
 async function cachedBundle(scope: string): Promise<SkillBundle> {
-  return bundleOf(
-    `personal:${scope}`,
-    String(await getScopeSyncRevision(scope)),
-    safeJoinUnder(getScopeCacheDir(scope), 'skills'),
-  )
+  const { dir, revision } = await readScopeCache(scope)
+
+  return bundleOf(`personal:${scope}`, String(revision), safeJoinUnder(dir, 'skills'))
 }

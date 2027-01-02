@@ -14,24 +14,28 @@ export function mostConstrainedWindow(quota: RuntimeQuota | undefined): RuntimeQ
   return worst
 }
 
-const labelParts = (window: RuntimeQuotaWindow) => window.label.split(' · ')
-const isHourPart = (part: string) => /^\d+-hour$/u.test(part)
-const windowHours = (window: RuntimeQuotaWindow) =>
-  labelParts(window).find(isHourPart)?.split('-')[0]
-const isWeekly = (window: RuntimeQuotaWindow) => labelParts(window).includes('Weekly')
+const WEEK_HOURS = 168
 
-/** What a window is metered for, when it is not the whole account: "Gemini" in "Gemini · 5-hour",
- *  "Opus" in "Weekly · Opus". */
-const windowScope = (window: RuntimeQuotaWindow) =>
-  window.label === 'Rolling window'
-    ? undefined
-    : labelParts(window).find((part) => part !== 'Weekly' && !isHourPart(part))
+export type QuotaRow = { name: string; window: RuntimeQuotaWindow }
 
-export type QuotaRow = { name: string; scope?: string; window: RuntimeQuotaWindow }
+/** The usage `model` draws on. Antigravity keeps one quota per model family, the `3p-` windows
+ *  for Claude and GPT and the rest for Gemini; every other runtime, and a model of neither
+ *  family, keeps them all. The backend's `windowsFor` decides the same way. */
+export function modelQuota(quota: RuntimeQuota | undefined, model = ''): RuntimeQuota | undefined {
+  const gemini = /gemini/iu.test(model)
+  const thirdParty = /claude|gpt/iu.test(model)
+
+  if (quota?.provider !== 'antigravity' || gemini === thirdParty) return quota
+
+  return {
+    ...quota,
+    windows: quota.windows.filter((window) => window.id.startsWith('3p-') === thirdParty),
+  }
+}
 
 /** The unscoped windows, or, when there are none, the scoped ones. */
 const unscopedFirst = (windows: RuntimeQuotaWindow[]) => {
-  const unscoped = windows.filter((window) => !windowScope(window))
+  const unscoped = windows.filter((window) => !window.scope)
 
   return unscoped.length > 0 ? unscoped : windows
 }
@@ -42,7 +46,12 @@ const tightest = (windows: RuntimeQuotaWindow[]) =>
     undefined,
   )
 
-/** The lines a runtime's usage is read from: the session window (the shortest hour-window, or
+/** The week a runtime's usage is read from: its general one, else the tightest of those metered
+ *  per model. */
+export const weekWindow = (windows: RuntimeQuotaWindow[]) =>
+  tightest(unscopedFirst(windows.filter((window) => window.hours === WEEK_HOURS)))
+
+/** The lines a runtime's usage is read from: the session window (the shortest one under a day, or
  *  OpenCode Go's rolling one) and the weekly one. A window metered per model (Antigravity's
  *  "Gemini · 5-hour") only fills a line the account has no general window for, as the tightest
  *  of its kind, and its row carries the model. Every other window stays in the tooltip.
@@ -50,26 +59,44 @@ const tightest = (windows: RuntimeQuotaWindow[]) =>
  *  under its own name. */
 export function quotaRows(quota: RuntimeQuota | undefined): QuotaRow[] {
   if (!quota?.available) return []
-  const rolling = quota.windows.find((window) => window.label === 'Rolling window')
-  const hourly = unscopedFirst(quota.windows.filter((window) => windowHours(window)))
-  const shortest = Math.min(...hourly.map((window) => Number(windowHours(window))))
-  const session = tightest(hourly.filter((window) => Number(windowHours(window)) === shortest))
-  const week = tightest(unscopedFirst(quota.windows.filter(isWeekly)))
+  const rolling = quota.windows.find((window) => window.id === 'rolling')
+  const hourly = unscopedFirst(quota.windows.filter((window) => (window.hours ?? 24) < 24))
+  const shortest = Math.min(...hourly.map((window) => window.hours ?? 24))
+  const session = tightest(hourly.filter((window) => window.hours === shortest))
+  const week = weekWindow(quota.windows)
   const rows: QuotaRow[] = []
-  const add = (name: string, window: RuntimeQuotaWindow) => {
-    const scope = windowScope(window)
-
-    rows.push({ name: scope ? `${name} ${scope}` : name, ...(scope ? { scope } : {}), window })
+  const add = (short: string, window: RuntimeQuotaWindow) => {
+    rows.push({ name: window.scope ? `${short} ${window.scope}` : short, window })
   }
 
-  if (session) add(t('{h}h', { h: windowHours(session) ?? '' }), session)
+  if (session) add(t('{h}h', { h: session.hours ?? '' }), session)
   if (!session && rolling) add(t('Roll'), rolling)
   if (week) add(t('Week'), week)
   if (rows.length > 0) return rows
   const only = mostConstrainedWindow(quota)
   const names: Record<string, string> = { Monthly: t('Month'), Daily: t('Day') }
 
-  return only ? [{ name: names[only.label] ?? only.label, window: only }] : []
+  if (!only) return []
+
+  return [{ name: names[only.label] ?? only.label, window: only }]
+}
+
+/** The line of `quotaRows` that reads when only one fits: the tightest. A window that stays in
+ *  the tooltip (Claude's "Weekly · Opus", say) never picks it. */
+export function tightestQuotaRow(quota: RuntimeQuota | undefined): QuotaRow | undefined {
+  return quotaRows(quota).reduce<QuotaRow | undefined>(
+    (worst, row) => (!worst || row.window.usedPercent > worst.window.usedPercent ? row : worst),
+    undefined,
+  )
+}
+
+/** The line of a runtime no model is picked for yet: the model family with the most left, since
+ *  the runtime can still run on it while another is used up. */
+export function pickerQuotaRow(quota: RuntimeQuota | undefined): QuotaRow | undefined {
+  return ['gemini', 'claude']
+    .flatMap((family) => tightestQuotaRow(modelQuota(quota, family)) ?? [])
+    .sort((a, b) => a.window.usedPercent - b.window.usedPercent)
+    .at(0)
 }
 
 /** Warning from 80% used and danger from 95%, as on iOS and Android. `exhausted` is danger too,

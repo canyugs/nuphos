@@ -79,6 +79,9 @@ Object.assign(dom, {
 
       return {}
     },
+    boxSetCustomProvider: async (...args: unknown[]) => {
+      calls.saved.push(args)
+    },
     boxRemoveAgent: async (_deviceId: string, _teamId: string, instanceId: string) => {
       calls.removed.push(instanceId)
     },
@@ -105,6 +108,9 @@ Object.assign(dom, {
 const { BoxAgentSetup } = await import('./BoxAgentSetup')
 const { createRoot } = await import('react-dom/client')
 
+/** The first step as `AddAccountDialog` leaves it once a CLI and computer are chosen. */
+const chosen = { picker: null, blocked: false, onStart: () => {} }
+
 test('a runtime that is set up says it is ready until Done', async () => {
   const container = dom.document.createElement('div')
 
@@ -116,6 +122,7 @@ test('a runtime that is set up says it is ready until Done', async () => {
     await act(() =>
       root.render(
         createElement(BoxAgentSetup, {
+          ...chosen,
           teamId: 't1',
           device: { deviceId: 'd1', label: 'Atlas Studio' },
           provider: 'cursor',
@@ -136,7 +143,7 @@ test('a runtime that is set up says it is ready until Done', async () => {
 
     assert.equal(
       container.querySelector('[role="dialog"]')?.getAttribute('aria-label'),
-      'Cursor runtime added',
+      'Cursor account added',
     )
     assert.match(text, /Cursor is ready on Atlas Studio/)
     assert.match(text, /Bots and tasks can now run on it\./)
@@ -164,14 +171,15 @@ function type(field: Element, value: string) {
   )
 }
 
-async function addOpenCode(container: HTMLElement, provider = 'opencode') {
+async function addOpenCode(container: HTMLElement, provider = 'opencode', device = {}) {
   const root = createRoot(container)
 
   await act(() =>
     root.render(
       createElement(BoxAgentSetup, {
+        ...chosen,
         teamId: 't1',
-        device: { deviceId: 'd1', ownerUserId: 'u1', label: 'Atlas Studio' },
+        device: { deviceId: 'd1', ownerUserId: 'u1', label: 'Atlas Studio', ...device },
         provider,
         agents: [],
         onDone: () => {},
@@ -190,6 +198,29 @@ async function addOpenCode(container: HTMLElement, provider = 'opencode') {
 
   return root
 }
+
+test('one added on another computer that takes a custom provider saves it there', async () => {
+  const container = dom.document.createElement('div') as unknown as HTMLElement
+
+  dom.document.body.append(container as never)
+  calls.saved = []
+  calls.logins = 0
+  const root = await addOpenCode(container, 'opencode', {
+    deviceId: 'box',
+    customProviders: ['claude-code', 'codex', 'opencode'],
+  })
+
+  try {
+    assert.deepEqual(calls.saved, [
+      ['box', 't1', 'i1', { baseUrl: 'http://127.0.0.1:4000/v1', models: ['llama3', 'qwen3'] }],
+    ])
+    assert.equal(calls.logins, 0)
+    assert.match(container.textContent ?? '', /OpenCode is ready on Atlas Studio/)
+  } finally {
+    await act(() => root.unmount())
+    container.remove()
+  }
+})
 
 test('an OpenCode here with its own provider saves it and skips the sign-in', async () => {
   const container = dom.document.createElement('div') as unknown as HTMLElement
@@ -260,6 +291,7 @@ test('a Codex or Claude Code here saves its own provider too; Azure is not one o
   await act(() =>
     root.render(
       createElement(BoxAgentSetup, {
+        ...chosen,
         teamId: 't1',
         device: { deviceId: 'd1', ownerUserId: 'u1', label: 'Atlas Studio' },
         provider: 'claude-code',
@@ -296,6 +328,7 @@ test('a new Antigravity asks for its name like any runtime, and leaving its sign
     await act(async () => {
       root.render(
         createElement(BoxAgentSetup, {
+          ...chosen,
           teamId: 't1',
           device: { deviceId: 'd1', ownerUserId: 'u1', label: 'Atlas Studio' },
           provider: 'antigravity',
@@ -354,6 +387,7 @@ test("a new Codex here may take this computer's own sign-in, which lists that ag
     await act(() =>
       root.render(
         createElement(BoxAgentSetup, {
+          ...chosen,
           teamId: 't1',
           device: { deviceId: 'd1', ownerUserId, label: 'Atlas Studio' },
           provider: 'codex',
@@ -438,6 +472,7 @@ test("a new CodeBuddy here may take this computer's own sign-in, though it has n
     await act(() =>
       root.render(
         createElement(BoxAgentSetup, {
+          ...chosen,
           teamId: 't1',
           device: { deviceId: 'd1', ownerUserId: 'u1', label: 'Atlas Studio' },
           provider: 'codebuddy',
@@ -494,6 +529,7 @@ async function openAntigravity(container: HTMLElement) {
   await act(() =>
     root.render(
       createElement(BoxAgentSetup, {
+        ...chosen,
         teamId: 't1',
         device: { deviceId: 'd1', ownerUserId: 'u1', label: 'Atlas Studio' },
         provider: 'antigravity',

@@ -40,6 +40,8 @@ struct CredentialCatalog: Equatable, Sendable {
         let detail: String?
         /// A device that is offline or has local exec off. Shown only while selected, so it can be unticked.
         var offline = false
+        /// The member's own account its provider now refuses, until they sign in to it again.
+        var refused = false
         /// One of `explicitOptInPersonalProviders`: it can be ticked, but only by hand.
         var explicitOptIn: Bool {
             provider.selectionKey == "personalCredentialIds" && CredentialCatalog.explicitOptInPersonalProviders.contains(id)
@@ -63,7 +65,6 @@ struct CredentialCatalog: Equatable, Sendable {
         .init(optionsKey: "aliyunAccounts", selectionKey: "aliyunAccountIds", title: "Alibaba Cloud", logo: "logo-aliyun", idKey: "accountId", labelKeys: ["label"], detailKeys: ["roleArn"]),
         .init(optionsKey: "volcengineAccounts", selectionKey: "volcengineAccountIds", title: "Volcengine", logo: "logo-volcengine", idKey: "accountId", labelKeys: ["label"], detailKeys: ["roleTrn"]),
         .init(optionsKey: "huaweiAccounts", selectionKey: "huaweiAccountIds", title: "Huawei Cloud", logo: "logo-huawei", idKey: "accountId", labelKeys: ["label"], detailKeys: ["domainId"]),
-        .init(optionsKey: "zeaburProviders", selectionKey: "zeaburIds", title: "Zeabur", logo: "logo-zeabur", idKey: "zeaburId", labelKeys: ["name"], detailKeys: ["kind"]),
         .init(optionsKey: "onpremClusters", selectionKey: "onpremClusterIds", title: "Clusters", logo: "logo-kubernetes", idKey: "clusterId", labelKeys: ["label"], detailKeys: ["contextName"]),
         .init(optionsKey: "tailscaleClients", selectionKey: "tailscaleClientIds", title: "Tailscale", logo: "logo-tailscale", idKey: "clientId", labelKeys: ["label"], detailKeys: ["oauthClientId"]),
         .init(optionsKey: "betterStackIntegrations", selectionKey: "betterStackIntegrationIds", title: "Better Stack", logo: "logo-betterstack", idKey: "integrationId", labelKeys: ["label"], detailKeys: []),
@@ -102,6 +103,11 @@ struct CredentialCatalog: Equatable, Sendable {
     var isEmpty: Bool { sections.isEmpty }
     var allItems: [Item] { sections.flatMap(\.items) }
 
+    /// The member's own providers with an account that still works.
+    var connectedPersonal: Set<String> {
+        Set(allItems.filter { $0.provider.selectionKey == "personalCredentialIds" && !$0.refused }.map(\.id))
+    }
+
     init(json: JSONValue) {
         sections = Self.providers.compactMap { provider in
             let rows = json[provider.optionsKey]?.arrayValue ?? []
@@ -113,7 +119,7 @@ struct CredentialCatalog: Equatable, Sendable {
                 case "devices": break
                 case "managedConnectors": return Item(provider: provider, id: id, label: label, detail: Self.includedUsage(row))
                 case "monidIntegrations": return Item(provider: provider, id: id, label: label, detail: detail.map { String(localized: "Vault · \($0)") })
-                default: return Item(provider: provider, id: id, label: label, detail: detail)
+                default: return Item(provider: provider, id: id, label: label, detail: detail, refused: row["status"]?.stringValue == "reconnect_required")
                 }
                 let platform = detail.map(Self.platformName)
                 let offline = row["available"]?.boolValue == false
@@ -139,7 +145,7 @@ struct CredentialCatalog: Equatable, Sendable {
         "sonarqube": "sonarqubeIntegrationIds", "notion": "notionIntegrationIds", "upstash": "upstashAccountIds",
         "resend": "resendIntegrationIds", "trello": "trelloIntegrationIds", "figma": "figmaIntegrationIds", "supabase": "supabaseIntegrationIds", "vercel": "vercelIntegrationIds", "canva": "canvaIntegrationIds", "cloudflare": "cloudflareAccountIds",
         "betterstack": "betterStackIntegrationIds", "uptime-kuma": "uptimeKumaInstanceIds",
-        "tailscale": "tailscaleClientIds", "zeabur": "zeaburIds", "vanta": "vantaIntegrationIds",
+        "tailscale": "tailscaleClientIds", "vanta": "vantaIntegrationIds",
         "secureframe": "secureframeIntegrationIds", "aws": "awsRoleIds", "gcp": "gcpServiceAccountIds",
         "azure": "azureAccountIds", "linode": "linodeAccountIds", "hetzner": "hetznerAccountIds",
         "tencent": "tencentAccountIds", "aliyun": "aliyunAccountIds", "volcengine": "volcengineAccountIds",

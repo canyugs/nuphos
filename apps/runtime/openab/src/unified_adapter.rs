@@ -191,7 +191,20 @@ impl ChatAdapter for UnifiedGatewayAdapter {
     }
 
     async fn send_message(&self, channel: &ChannelRef, content: &str) -> Result<MessageRef> {
-        let reply = self.build_reply(channel, content, None, None);
+        self.send_terminal_message(channel, content, None).await
+    }
+
+    async fn send_terminal_message(
+        &self,
+        channel: &ChannelRef,
+        content: &str,
+        stop_reason: Option<&str>,
+    ) -> Result<MessageRef> {
+        // Only ACP reads the reason; other platforms get a plain message.
+        let command = stop_reason
+            .filter(|_| channel.platform == "acp")
+            .map(|reason| format!("finish_turn:{reason}"));
+        let reply = self.build_reply(channel, content, command.as_deref(), None);
         self.dispatch_reply(&reply).await;
         Ok(MessageRef {
             channel: channel.clone(),
@@ -260,6 +273,15 @@ impl ChatAdapter for UnifiedGatewayAdapter {
         self.dispatch_reply(&snapshot).await;
         let failure = self.build_reply(channel, error, Some("agent_error"), None);
         self.dispatch_reply_with_error(&failure, error_data).await;
+        Ok(())
+    }
+
+    fn before_agent_prompt(&self, channel: &ChannelRef) -> Result<()> {
+        if let Some(prompts) = &self.gw_state.acp_undelivered_prompts {
+            prompts
+                .deliver(&channel.channel_id)
+                .map_err(|e| anyhow::anyhow!("the client took this prompt back: {e}"))?;
+        }
         Ok(())
     }
 
@@ -363,6 +385,7 @@ impl ChatAdapter for UnifiedGatewayAdapter {
 mod tests {
     use super::*;
     use openab_core::adapter::{AdapterRouter, MessageContext};
+    use openab_gateway::adapters::undelivered_prompts::UndeliveredPrompts;
 
     /// Speaks just enough ACP to take one prompt, and writes that prompt to `$1`.
     const AGENT: &str = r#"
@@ -371,7 +394,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"initialize"'*) result='{"protocolVersion":1,"agentCapabilities":{}}' ;;
     *'"session/new"'*) result='{"sessionId":"agent-session"}' ;;
-    *'"session/prompt"'*) printf '%s\n' "$line" >>"$1"; result='{"stopReason":"end_turn"}' ;;
+    *'"session/prompt"'*) printf '%s\n' "$line" >>"$1"; result='{"stopReason":"max_tokens"}' ;;
     *) continue ;;
   esac
   printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
@@ -415,6 +438,11 @@ done
         let (event_tx, _events) = tokio::sync::broadcast::channel(1);
         let mut state = AppState::test_default(event_tx);
         state.acp_reply_registry = Some(Default::default());
+        let open = || UndeliveredPrompts::open(dir.path().join("undelivered"));
+        let prompt_id = "173201f5-7973-4186-ae78-e63c2988d1b9";
+        let prompts = open();
+        prompts.hold("acp_detached", prompt_id);
+        state.acp_undelivered_prompts = Some(Arc::new(prompts));
         let state = Arc::new(state);
         state
             .acp_session_operations
@@ -448,10 +476,14 @@ done
 
         let prompts = std::fs::read_to_string(received).unwrap_or_default();
         assert_eq!(prompts.matches("hello agent").count(), 1, "{prompts}");
+        assert!(
+            !open().reclaim("acp_detached", prompt_id),
+            "a delivered prompt is not sent again after a restart"
+        );
         assert_eq!(
             state.acp_session_operations.snapshot("acp_detached")["lastOutcome"]["result"]
                 ["stopReason"],
-            "end_turn"
+            "max_tokens"
         );
     }
 }

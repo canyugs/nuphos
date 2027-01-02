@@ -2,7 +2,6 @@ import * as atlas from '../atlas'
 import * as discordInstall from '../discord-install'
 import * as slackInstall from '../slack-install'
 
-import { dashboardChannels } from './channels-dashboards'
 import { designChannels } from './channels-designs'
 import { skillChannels } from './channels-skills'
 import { teamBoardChannels } from './channels-team-boards'
@@ -117,11 +116,14 @@ export const teamChannels = {
     atlas.archGetDiagram(teamId, diagramId),
   'arch:createDiagram': (_e: unknown, teamId: string, name: string) =>
     atlas.archCreateDiagram(teamId, name),
-  'arch:saveDiagram': (_e: unknown, teamId: string, diagramId: string, patch: unknown) =>
-    atlas.archSaveDiagram(teamId, diagramId, patch),
+  'arch:saveDiagram': (
+    _e: unknown,
+    teamId: string,
+    diagramId: string,
+    patch: { updatedAt?: string },
+  ) => atlas.archSaveDiagram(teamId, diagramId, patch),
   'arch:deleteDiagram': (_e: unknown, teamId: string, diagramId: string) =>
     atlas.archDeleteDiagram(teamId, diagramId),
-  ...dashboardChannels,
   ...skillChannels,
   ...designChannels,
   ...teamBoardChannels,
@@ -131,6 +133,7 @@ export const teamChannels = {
     file: { filename: string; bytes: Uint8Array; contentType?: string },
     prompt?: string,
   ) => atlas.voiceTranscribe(teamId, file, prompt),
+  'voice:access': (_e: unknown, teamId: string) => atlas.voiceAccess(teamId),
   'voice:callStart': (_e: unknown, teamId: string, sessionId: string) =>
     atlas.voiceCallStart(teamId, sessionId),
   'voice:callRenew': (_e: unknown, teamId: string, callId: string) =>

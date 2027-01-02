@@ -72,8 +72,8 @@ public key, five groups of four characters such as `1A2B-3C4D-5E6F-7A8B-9C0D`.
 
 1. On the new device, add it to your vault. It shows its fingerprint and waits
    for approval. For a remote computer, Desktop shows the fingerprint when you
-   add it. That fingerprint comes through Nuphos. For your most sensitive
-   computers, run `nuphos vault enroll` on them over your own SSH instead.
+   add it. That fingerprint comes through Nuphos. To compare the one the
+   computer itself holds, run `nuphos vault fingerprint` on it over your own SSH.
 2. On a device already in your vault, find the waiting device and start the
    approval. It shows the fingerprint of the key Nuphos has for that device.
 3. Approve only if the two fingerprints match. A mismatch means the key Nuphos
@@ -91,6 +91,11 @@ The fingerprint a device shows for itself comes from the private key it holds,
 not from what Nuphos returns. On Desktop, approval is tied to the fingerprint
 you saw: if the device's key changed since you compared it, nothing is approved.
 
+Each app and CLI keeps the keys you confirmed on it, and shares items only with
+those. A device you approved on another one shows **Waiting for approval** here
+until you compare its fingerprint on this device too. Once a device leaves your
+vault, compare it again if it comes back.
+
 ### Remove a device
 
 Removing a device deletes it from your vault together with its wrapped keys,
@@ -102,13 +107,14 @@ device from any of your devices, including one you no longer have.
   remove it, rotate the secrets at the services that issued them, and then
   save the new values in your vault.
 - **Removing a device does not sign it out of your account.** If the device
-  was lost, also sign it out under **Signed-in devices**. See
-  [See where you're signed in](/use/mobile#see-where-you’re-signed-in).
-  Command-line and agent tokens are revoked separately. See
-  [Review and revoke](/developers/cli#review-and-revoke). Signing out the
-  device doesn't disconnect apps connected through MCP sign-in either; you sign
-  those out on the computer itself. See
-  [Sign an app out](/connectors/mcp#sign-an-app-out).
+  was lost, also sign it out under **Signed-in devices**. **Sign out all other
+  devices** there disconnects apps connected through MCP sign-in too. Signing
+  out only the lost device doesn't; then sign those apps out on the computer
+  itself. See
+  [See where you're signed in](/use/mobile#see-where-you’re-signed-in) and
+  [Sign an app out](/connectors/mcp#sign-an-app-out). Command-line and agent
+  tokens are revoked separately. See
+  [Review and revoke](/developers/cli#review-and-revoke).
 - **A device stays if any item is shared only with it.** Share those items
   with another enrolled device, or delete them, before removing the device.
   This applies even when other devices are enrolled in your vault.
@@ -160,6 +166,25 @@ share the items it needs through **Shared with**. Programs running under its
 user account, including its Bots and Tasks, can read those shared items; so
 can anyone with access to that account. Approval alone does not share them.
 
+### Save a secret a Bot asks for
+
+When a Bot or Task asks for a secret on a card, tick **Also save to my Vault** in
+Desktop before you select **Send securely**. The value still goes to the computer
+that asked for it, and Desktop also saves it as a new item in your vault.
+
+- The name starts as the one the Bot asked for. If your vault already has an item
+  with that name, choose another: the card never replaces an item.
+- Only this computer can read the item, unless you choose others under **Shared
+  with**. Anyone who can use a computer you share with can read it. If another
+  computer asked for the secret, a later run there cannot read the item until you
+  share it with that computer.
+- If it cannot be saved to your vault, the value is already on the computer that
+  asked for it. Try again, or untick the box to continue without saving.
+- Left unticked, the value is not saved to your vault.
+
+This computer has to be in your vault first. Cards for a connector's key or the
+details of a website's form do not offer this.
+
 ## Use the vault on your phone
 
 In the iOS or Android app, open **Account → Vault**.
@@ -182,9 +207,11 @@ and its **Items** list appears.
 - **Devices** lists every device with its fingerprint, with **Approve** for a
   waiting one and **Remove**.
 - **Items** shows each item and who it is **Shared with**. A new item saved on
-  a phone is shared with every enrolled device except computers added with
-  **Add to Vault…** or `nuphos agent --join`. **Edit** keeps an item's current
-  recipients. Change who an item is shared with in Desktop.
+  a phone is shared with that phone and the devices approved on it, except
+  computers added with **Add to Vault…** or `nuphos agent --join`. Before you
+  save, the app names the devices it leaves out. Approve them on the phone first:
+  it can't add them later. **Edit** keeps an item's current recipients. Change
+  who an item is shared with in Desktop, on a computer that can open it.
 - **Copy** puts a value on the clipboard and removes it after 1 minute on iOS
   and 45 seconds on Android. On iOS, the copied value stays on that iPhone.
 
@@ -196,28 +223,34 @@ Nuphos on a computer. After that, open **Account → the team's name → Team ke
 in the iOS or Android app to give a phone its own copy:
 
 1. Add the phone to your vault, then choose **Request access**.
-2. Ask a team administrator to check that they see the fingerprint your phone
-   shows, and to approve it.
+2. Your phone shows a code of 24 characters. A team administrator reads it on
+   your screen and types it to approve the phone.
+3. Choose **Check the team key** and unlock your vault. The phone then shows that
+   it holds the team key.
 
 An administrator whose phone holds the team key can also approve other devices
-there. Compare the fingerprint on both screens and confirm that they match; only
-then can you choose **Approve**. After approval, a device can read all end-to-end
-encrypted content in the team. Removing it later stops future access only.
+there: choose **Approve…** and type the code the waiting device shows. Read it on
+that device, or over your own SSH connection. After approval, a device can read
+all end-to-end encrypted content in the team. Removing it later stops future
+access only.
 
-In an end-to-end encrypted team, a phone that holds the team key shows messages
-and titles as usual, and encrypts the messages, chat posts, titles and written
-answers you send. The app asks for your fingerprint, face or screen lock before
-it uses the key, and forgets the key when the phone locks or soon after you leave
-the app: about 20 seconds on iOS, a minute on Android. Without the key, the phone
-says it can't decrypt a message, and it doesn't send yours. Files can't be sent
-in an end-to-end encrypted team yet. A paired Apple Watch reads and sends
-through the iPhone, so it works only while the iPhone has the key.
+In an end-to-end encrypted team, a phone that holds the team key shows messages,
+titles and Bot names as usual, and encrypts the messages, chat posts, titles, Bot
+names and written answers you send. The app asks for your fingerprint, face or
+screen lock before it uses the key, and forgets the key when the phone locks or
+soon after you leave the app: about 20 seconds on iOS, a minute on Android.
+Without the key, the phone says it can't decrypt a message, and it doesn't send
+yours. Files can't be sent in an end-to-end encrypted team yet, and the apps can't
+open its computers' files, save a secret on them, or show their screens, browser
+tabs or terminals. A paired Apple Watch reads and sends through the iPhone, so it
+works only while the iPhone has the key.
 
 ## Use the vault from the CLI
 
 ```bash
 nuphos vault enroll [--name NAME]      # add this device; the name defaults to the hostname
 nuphos vault devices                   # list devices with their state and fingerprint
+nuphos vault fingerprint               # on a remote computer: print the fingerprint of its key
 nuphos vault approve DEVICE_ID         # approve a waiting device after checking its fingerprint
 nuphos vault remove-device DEVICE_ID   # remove a device from your vault
 
@@ -229,10 +262,16 @@ nuphos vault rm NAME                   # delete an item
 ```
 
 - `enroll` on a new device prints the command to run on an enrolled device and
-  the fingerprint to compare.
+  the fingerprint to compare. Run it again to see the fingerprint of a device
+  already in your vault.
+- `fingerprint` runs on a remote computer added from Desktop or with
+  `nuphos agent --join`, without signing in. Pass `--user ID` if another person
+  than its owner added it.
 - `approve` shows the waiting device's fingerprint and asks you to confirm it.
   Without a terminal it refuses unless you pass `--yes`, which skips the
-  confirmation.
+  confirmation. `devices` lists a device approved elsewhere as `unconfirmed`
+  until you run `approve` for it here, and `set` needs every device the item is
+  shared with to be confirmed.
 - `set` reads the value from stdin so it stays out of your shell history.
   A new item is shared only with the CLI device saving it. Updating an
   existing item keeps its current recipients. Use Desktop to change sharing.
@@ -257,12 +296,24 @@ device's own key. Nuphos stores only those encrypted copies.
   computer already in their vault. That computer is the first to hold it.
 - **Request access.** Each member selects **Request access** for each of their
   vault devices, including the remote computers in their vault.
-- **Approve a request.** An administrator whose computer holds the key compares
-  the fingerprint on both screens, then approves. The device can then read all
+- **Approve a request.** A waiting device shows a code of 24 characters. An
+  administrator whose computer holds the key reads it on that device, or over
+  their own SSH connection, and types it to approve. The device can then read all
   end-to-end encrypted content in the team, including older content.
-- **Remove a device.** Its owner or an administrator can remove it. Then select
-  **Rotate key**, which makes a new version for the devices that remain. A
-  removed device can still read what it already received.
+- **Remove a device.** Its owner or an administrator can remove it. An
+  administrator's computer that holds the key makes a new version for the devices
+  that remain right away. Otherwise, select **Rotate key** on one that does. A
+  removed device can still read what it already received. Removing a member from
+  the team does the same for their devices.
+
+A remote computer without Nuphos for desktop shows its code with
+`nuphos vault team code`. Copy the whole command from the approval window and run
+it on that computer.
+
+Update Nuphos on a device before you approve it: an older version shows no code.
+If an older version made the team key, select **Rotate key** once. Devices that
+asked before then may have to ask again. After that, only an up-to-date Nuphos can
+change the team key. Older versions keep reading with it.
 
 ### Recovery code
 

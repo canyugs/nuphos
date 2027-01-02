@@ -194,6 +194,12 @@ test('inline card scopes SVG ids, lazy-mounts lightbox, and supports zoom, short
 
     assert.ok(lightbox, 'clicking diagram opens fullscreen lightbox')
     assert.ok(zoomCallback, 'fullscreen claims Cmd/Ctrl zoom keys')
+    await act(() => new Promise((done) => setTimeout(done, 20)))
+    assert.ok(dom.document.activeElement === lightbox, 'focus rests on the dialog')
+    assert.equal(
+      lightbox.querySelectorAll('[tabindex]:not([tabindex="-1"], button, span)').length,
+      0,
+    )
 
     const inlineSvgId = preview.querySelector('svg')?.getAttribute('id')
     const lightboxSvgId = lightbox.querySelector('svg')?.getAttribute('id')
@@ -206,14 +212,22 @@ test('inline card scopes SVG ids, lazy-mounts lightbox, and supports zoom, short
     const resetBtn = lightbox.querySelector('button[aria-label="Zoom to fit"]') as HTMLButtonElement
     const copyBtn = lightbox.querySelector('button[aria-label="Copy source"]') as HTMLButtonElement
 
+    // A scrollbar at Fit would shrink the size Fit is measured from, and the diagram would flicker.
+    const overflow = () =>
+      lightbox
+        .querySelector('[data-testid="mermaid-lightbox-viewport"]')
+        ?.className.match(/overflow-\w+/)?.[0]
+
     assert.equal(resetBtn.textContent, '100%')
     assert.equal(zoomOut.disabled, true)
+    assert.equal(overflow(), 'overflow-hidden')
 
     await act(async () => {
       zoomIn.click()
     })
     assert.equal(resetBtn.textContent, '150%')
     assert.equal(zoomOut.disabled, false)
+    assert.equal(overflow(), 'overflow-auto')
 
     await act(async () => {
       zoomCallback?.('in')

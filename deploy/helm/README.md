@@ -118,7 +118,6 @@ Both voice features are off until their key is set:
 ```yaml
 voice:
   geminiApiKey: <key>   # live voice calls in Desktop, iOS and Android; Google bills the key's project
-  monthlyMinutes: 600   # optional: call minutes per team per month; empty is unlimited
   openaiApiKey: <key>   # voice input in the mobile apps; OpenAI bills the key's account
 ```
 
@@ -282,9 +281,14 @@ secrets:
   existingSecret: nuphos-backend
 ```
 
+Your own MongoDB must be a replica set, because the backend uses transactions. A
+single-member replica set is enough.
+
 With `storage.enabled: false` the chart renders no RustFS and no storage
-Ingress; create the buckets yourself, the journal bucket with Object Lock enabled, and put the secret key in
-`STORAGE_SECRET_KEY` of the Secret, next to `storage.accessKey`. The NetworkPolicies
+Ingress; create the buckets yourself, the journal bucket with Object Lock enabled. On the
+file transfers bucket, add a lifecycle rule that deletes objects under `transfers/`
+after 1 day. Put the secret key in `STORAGE_SECRET_KEY` of the Secret, next to
+`storage.accessKey`. The NetworkPolicies
 cover only the services the chart runs; label the backend with
 `backend.podLabels` if your own policies admit clients by label.
 
@@ -324,6 +328,30 @@ Upgrade with the values file you installed with, or with
 `--reset-then-reuse-values` (Helm 3.14+). Plain `--reuse-values` keeps the
 previous chart's defaults, so settings added in a newer chart are missing and the
 upgrade fails to render.
+
+The bundled RustFS deletes files sent in chats, stored under `transfers/` in the
+file transfers bucket, once they are older than a day. After an upgrade from a
+chart without this rule, files of that age that are already there are deleted
+too. Every start of RustFS replaces all lifecycle rules of that bucket, so rules
+you added to it yourself are lost.
+
+## Converting Dashboards
+
+Boards replaced Dashboards. No page shows a Dashboard anymore, so one that was
+never converted keeps its data but nobody can open it: its old link says the
+Board was deleted or is no longer shared, its panels are gone from Home, and its
+scheduled refreshes and alerts stop.
+
+Convert them after upgrading, or before on 0.214. If you run a release older than
+0.214, upgrade to 0.214 first. Run the script without `--apply` to see what it
+would do, back up MongoDB, then run it with `--apply`:
+
+```bash
+kubectl -n nuphos exec deploy/nuphos-backend -- bun run scripts/convert-dashboards-to-boards.ts
+kubectl -n nuphos exec deploy/nuphos-backend -- bun run scripts/convert-dashboards-to-boards.ts --apply
+```
+
+Empty Dashboards and ones with more than 25 panels are left as they are.
 
 ## Upgrading to 0.6.0
 

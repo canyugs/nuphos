@@ -50,6 +50,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -115,6 +117,8 @@ fun CloudOnboardingTour(
     onOpenBot: (OnboardingBotChat) -> Unit = {},
     resuming: Boolean = false,
     onClaim: () -> Unit = {},
+    // Without it no notification can arrive, so the tour does not offer them.
+    push: Boolean = ai.nuphos.android.data.hasPlayServices(LocalContext.current),
 ) {
     val context = LocalContext.current
     // The pages pushed after the first, as iOS's navigation path.
@@ -138,7 +142,7 @@ fun CloudOnboardingTour(
             },
             actions = { more() },
         ) {}
-        AnimatedContent(
+        CompositionLocalProvider(LocalTourDots provides if (push) TOUR_PAGES else TOUR_PAGES - 1) { AnimatedContent(
             targetState = current,
             transitionSpec = {
                 if (targetState > initialState) (slideInHorizontally { it } + fadeIn()) togetherWith (slideOutHorizontally { -it / 3 } + fadeOut())
@@ -154,7 +158,7 @@ fun CloudOnboardingTour(
                 when (page) {
                     0 -> AppDemoPage(animate, next = { path = path + 1 })
                     1 -> ComputerPage(animate, next = { path = path + 2 })
-                    2 -> ToolsPage(animate, toolPicks, onPicks = { toolPicks = it }, next = { path = path + 3 })
+                    2 -> ToolsPage(animate, toolPicks, onPicks = { toolPicks = it }, next = { path = path + if (push) 3 else 4 })
                     3 -> NotificationsPage(animate, next = { path = path + 4 })
                     else -> ClaimPage(animate, token, toolPicks, startClaimed = claimed,
                         onClaimed = {
@@ -164,7 +168,7 @@ fun CloudOnboardingTour(
                         skip = onFinish, onFinish = onFinish, onOpenBot = onOpenBot)
                 }
             }
-        }
+        } }
     }
 }
 
@@ -175,6 +179,9 @@ internal const val LAST_PAGE = 4
 
 /** The pages with dots: the app, the computer, tools and notifications. Claiming has none. */
 internal const val TOUR_PAGES = 4
+
+/** One fewer when the notifications page, the last with dots, is skipped. */
+private val LocalTourDots = compositionLocalOf { TOUR_PAGES }
 
 /** Whether the system asks for no animation (animator duration scale 0), as iOS Reduce Motion. */
 @Composable
@@ -270,7 +277,7 @@ internal fun TourHeader(title: String, detail: String, modifier: Modifier = Modi
 @Composable
 internal fun PageDots(current: Int) {
     Row(Modifier.clearAndSetSemantics {}, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        repeat(TOUR_PAGES) { index ->
+        repeat(LocalTourDots.current) { index ->
             Box(Modifier.size(width = if (index == current) 14.dp else 6.dp, height = 6.dp).clip(RoundedCornerShape(3.dp))
                 .background(if (index == current) TourColors.heading else TourColors.muted.copy(alpha = 0.3f)))
         }

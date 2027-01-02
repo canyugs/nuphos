@@ -11,6 +11,7 @@ import { Composer } from '../agent/panel/Composer'
 import { composerDraftKey } from '../agent/panel/composerDrafts'
 import { FileDropZone } from '../agent/panel/FileDropZone'
 import { JumpToLatestButton } from '../agent/panel/JumpToLatestButton'
+import { RuntimeMoveConfirm } from '../agent/panel/RuntimeMoveConfirm'
 import { useConversationRead } from '../agent/panel/useConversationRead'
 import {
   VisualizePromptContext,
@@ -24,7 +25,7 @@ import { botOfChannel, ownsBot } from './botChannel'
 import { BotDetailsPanel } from './BotDetails'
 import { ChannelEmptyState } from './ChannelEmptyState'
 import { ChannelMessages } from './ChannelMessages'
-import { ReplyingBanner } from './channelParts'
+import { ReplyingRow } from './channelParts'
 import { consumeChannelSeed, useChannelSeed } from './channelSeed'
 import { ChannelTitlebar } from './ChannelTitlebar'
 import { GroupBotDetails } from './GroupBotDetails'
@@ -91,9 +92,8 @@ export function ChannelPane({
   const preparingFirstReply = runtimeTurnActive(botState)
   const botOwned = ownsBot(teamId, bot, user.id, detail && agents)
   const lent = { manage: onOpenAgentSettings, agents, id: channelId, title, detail, chat }
-  const controls = useBotComposerControls([teamId, bot, botOwned, user, refresh, lent], openBot)
-  // An agent's visualizations and follow-up chips seed this chat's composer.
-  // So does a page that opens this chat to ask something, such as a dashboard panel.
+  const controls = useBotComposerControls([teamId, bot, botOwned, user, refresh, lent])
+  // An agent's visualizations and chips seed this composer, as does a page opening it to ask.
   const asked = useChannelSeed(channelId)
   const prompt = useLocalPromptSeed(
     restore ?? asked,
@@ -121,7 +121,7 @@ export function ChannelPane({
     !allMessages.length,
   )
   const approvals = toolApprovalRows(teamId, bot, botOwned, botState)
-  const cards = useBotChatCards(teamId, channelId, bot, canOpenTask, onOpenNuphosLink)
+  const cards = useBotChatCards(teamId, channelId, canOpenTask && bot, onOpenNuphosLink, messages)
   const fallbackBot = useBotChatFallback(teamId, channelId, bot, detail && agents, allMessages)
   const send: ComposerSend = (...args) => {
     void postDraft(...args)
@@ -248,12 +248,12 @@ export function ChannelPane({
             >
               <Composer
                 aboveStatus={
-                  replying ? (
-                    <ReplyingBanner reply={replying} onCancel={setReplying} />
-                  ) : (
-                    bot &&
-                    botOwned && <OnboardingConnectorActions {...{ teamId, channelId, bot, send }} />
-                  )
+                  !replying &&
+                  bot &&
+                  botOwned && <OnboardingConnectorActions {...{ teamId, channelId, bot, send }} />
+                }
+                aboveInput={
+                  <ReplyingRow chat={scrollRef} reply={replying} onCancel={setReplying} />
                 }
                 onSend={send}
                 onStop={() => {}}
@@ -287,6 +287,7 @@ export function ChannelPane({
             runtime={controls.runtime}
           />
         )}
+        <RuntimeMoveConfirm confirm={controls.moveConfirm} />
         {!bot && (
           <GroupBotDetails
             {...{ teamId, user, agents, refresh, named, onOpenSession, onOpenTask }}

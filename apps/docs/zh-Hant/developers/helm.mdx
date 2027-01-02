@@ -116,6 +116,8 @@ kubectl -n nuphos create secret generic nuphos-mongo \
   --from-literal=MONGODB_URI='mongodb+srv://nuphos:<password>@mongo.example.com/nuphos?tls=true'
 ```
 
+你自己的 MongoDB 必須是 replica set，因為後端會使用交易。只有一個成員的 replica set 也可以。
+
 當你設定了 `secrets.existingSecret`，chart 就不會建立自己的 Secret，而是從你的 Secret 讀取以下鍵：
 
 | 鍵 | 何時需要 |
@@ -199,7 +201,7 @@ helm install nuphos deploy/helm/nuphos -n nuphos -f values.production.yaml
 
 - **MongoDB。** 把完整的連線字串放在 Secret 中，例如來自 MongoDB Atlas 的連線字串。如果你的伺服器使用私有 CA，請用 `backend.extraVolumes` 與 `backend.extraVolumeMounts` 掛載 CA 檔案，並在連線字串中用 `tlsCAFile` 指定它。
 - **Redis。** 可以使用任何 Valkey、Redis 或 Dragonfly 伺服器。URL 的格式為 `redis://[user:password@]host:port/db`，使用 TLS 時則為 `rediss://`。請把密碼放進 URL：後端只會在 Sentinel 時讀取 `REDIS_PASSWORD`，不會用它補齊 URL。請把 URL 保存在 Secret 中，並讓 `redis.urlSecret.name` 指向它，同時設定 `valkey.enabled: false`。Chart 沒有 Sentinel 選項：請把供應商提供的單一位址交給後端。Chart 會以 `ATLAS_REDIS_URL` 傳入它，這會開啟 Redis，而且在兩者都有設定時優先於 `ATLAS_REDIS_SENTINELS`。排程的觸發條件與背景佇列都靠 Redis 執行，回覆也是靠它才能在多個後端副本之間串流。後端從 0.190.1 開始讀取 `ATLAS_REDIS_URL`，所以如果你固定了 `backend.image.tag`，請固定在 0.190.1 或更新版本。
-- **S3 儲存空間。** 任何相容 S3 的服務都可以，例如 Amazon S3、Cloudflare R2 或 MinIO。請在安裝前建立這三個 bucket。建立 journal bucket 時請開啟 Object Lock，因為後端會以保留期限寫入它。關閉 storage 時，chart 不會產生儲存空間的 Ingress，所以 `storage.url` 必須已經可以公開存取。當後端應該透過另一個位址（例如叢集內部位址）連到儲存空間時，請設定 `storage.endpoint`。
+- **S3 儲存空間。** 任何相容 S3 的服務都可以，例如 Amazon S3、Cloudflare R2 或 MinIO。請在安裝前建立這三個 bucket。建立 journal bucket 時請開啟 Object Lock，因為後端會以保留期限寫入它。請在檔案傳輸的 bucket 加上一條 lifecycle 規則，讓 `transfers/` 底下的物件在 1 天後刪除，因為對話裡的檔案只保留 24 小時。內建的 RustFS 會自己設定這條規則。關閉 storage 時，chart 不會產生儲存空間的 Ingress，所以 `storage.url` 必須已經可以公開存取。當後端應該透過另一個位址（例如叢集內部位址）連到儲存空間時，請設定 `storage.endpoint`。
 - **TLS 與 Ingress。** 關閉 storage 時，TLS 項目只需要後端的名稱。Agent 的回覆透過 WebSocket 串流，所以請如範例所示調高 proxy 逾時。Bot 套件最大可達 100 MB，這就是 body size 設為 `100m` 的原因。
 
 當 `https://api.example.com/health/ready` 回傳 200，就代表成功了。接著依照快速開始建立第一位使用者與團隊。
@@ -416,7 +418,7 @@ Nuphos 會要求 `read,write` scopes。
 
 ### Lark 與飛書
 
-這兩者沒有全伺服器共用的 App 金鑰。每個團隊在 Lark 或飛書中建立自己的自建應用程式，並在 Nuphos 中輸入它。在該應用程式中，把事件請求 URL 設為 `https://api.example.com/lark/events/<app-id>`，設定一個 Encrypt Key，並訂閱 `im.message.receive_v1`、`im.chat.member.bot.added_v1` 與 `im.chat.member.bot.deleted_v1`。該應用程式至少需要 `im:message:send_as_bot`、`im:resource` 與 `contact:read`。
+這兩者沒有全伺服器共用的 App 金鑰。每個團隊在 Lark 或飛書中建立自己的自建應用程式，並在 Nuphos 中輸入它。在該應用程式中，把事件請求 URL 設為 `https://api.example.com/lark/events/<app-id>`，設定一個 Encrypt Key，並訂閱 `im.message.receive_v1`、`im.chat.member.bot.added_v1` 與 `im.chat.member.bot.deleted_v1`。該應用程式至少需要 `im:message:send_as_bot`、`im:message:readonly`、`im:resource` 與 `contact:read`。
 
 在伺服器上，把 `LARK_TOKEN_ENCRYPTION_KEY` 設為一把加密金鑰。未設定時改用 `LINEAR_TOKEN_ENCRYPTION_KEY`。
 
@@ -480,7 +482,6 @@ Vercel 透過你自己的 Vercel 整合連接。請在 Vercel Integrations Conso
 | `backend.extraVolumes`、`backend.extraVolumeMounts` | `[]` | 額外的檔案，例如資料庫的 CA bundle |
 | `backend.resources` | 250m CPU、512Mi 記憶體 | Pod 大小。`nodeSelector`、`tolerations` 與 `affinity` 決定 pod 的配置位置。 |
 | `voice.geminiApiKey` | 無 | 即時語音通話使用的 Gemini API 金鑰。沒有它時，即時語音通話會關閉。使用 `secrets.existingSecret` 時，請改把 `GEMINI_API_KEY` 放在那裡。 |
-| `voice.monthlyMinutes` | 無，不設上限 | 每個團隊每月可使用的語音分鐘數。請見[語音分鐘數](/zh-Hant/billing#語音分鐘數)。 |
 | `voice.openaiApiKey` | 無 | 行動版 App 語音輸入使用的 OpenAI API 金鑰。沒有它時，語音輸入會關閉。使用 `secrets.existingSecret` 時，請改把 `OPENAI_API_KEY` 放在那裡。 |
 | `webrtc.stunUrls` | `[]` | STUN 伺服器，例如 `stun:turn.example.com:3478`。設定了它或 TURN 中繼時，桌面會透過 WebRTC 與觀看者點對點連線；連不上時則留在 WebSocket 串流。 |
 | `webrtc.turnUrls` | `[]` | TURN 中繼位址，例如 `turn:turn.example.com:3478?transport=udp`。這個 chart 不會執行中繼：請在觀看者和電腦都連得到的主機上執行 coturn。 |

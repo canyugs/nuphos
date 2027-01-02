@@ -9,6 +9,7 @@ import {
   updateThread,
 } from '@/lib/agent/thread-bridge'
 import { stopAgentThread } from '@/lib/agent/thread-stop'
+import { titleOf, wordsOf } from '@/lib/agent/title-schema'
 import { MODEL_ID_HINT } from '@/lib/mcp/model-id-hint'
 import { toolError, toolResult } from '@/lib/mcp/protocol'
 import { plaintextRefused } from '@/lib/team-encryption'
@@ -26,12 +27,9 @@ const common = {
     .min(1)
     .max(200)
     .describe('Short step label in the conversation language.'),
-  prompt: z
-    .string()
-    .trim()
-    .min(1)
-    .max(3000)
-    .describe('Bounded task or result; never include credentials.'),
+  prompt: wordsOf(3000).describe(
+    'Bounded task or result, in at most 3,000 characters; never include credentials.',
+  ),
 }
 // The thread's model picker: values from its agent's catalog, refused with the choices.
 const modelPick = {
@@ -43,7 +41,7 @@ const runtimeId = z.string().trim().min(1).optional().describe('From list_agent_
 const create = z
   .object({
     ...common,
-    title: z.string().trim().min(1).max(160),
+    title: titleOf(160).describe('What the Task is about, in at most 160 characters.'),
     runtimeId,
     requestId: z
       .string()
@@ -139,8 +137,8 @@ export function threadToolModule(
       {
         name: 'send_message_to_thread',
         description:
-          'Send work to a Task, or a report to its parent. To message another Bot use channel_create ' +
-          'and channel_post. The target keeps its own runtime. status is "started" when an ' +
+          'Send work to a Task; a Task returns results to its parent with report_task. To message another ' +
+          'Bot use channel_create and channel_post. The target keeps its own runtime. status is "started" when an ' +
           'idle thread started a turn now, "queued" when a busy thread will run it as its own turn ' +
           'after the turns ahead of it; neither means the task is done. ' +
           'An archived target is restored when the message runs. ' +
@@ -178,7 +176,8 @@ export function threadToolModule(
           'usage quota and the models it offers. Use it to pick a runtimeId or model for create_thread ' +
           "or update_task, for example when a thread has hit its agent's usage limit. " +
           'Agents listed in sharesQuotaWith are signed in to the same account and run out ' +
-          'together: moving to one of them does not get past a limit. One a thread cannot use says why in unavailable.',
+          'together: moving to one of them does not get past a limit. One a thread cannot use says why in unavailable; ' +
+          'one signed out on its computer is not listed, unless this conversation runs on it.',
         inputSchema: toolInputJsonSchema(list),
       },
       {
@@ -211,9 +210,9 @@ export function threadToolModule(
           'Nest an existing Nuphos thread under another conversation in the sidebar, e.g. your own ' +
           'session_id to group threads you manage, or pass parentThreadId null to stop nesting it. ' +
           'Both must be conversations you own in this team, and the parent must not already be nested ' +
-          'below the thread. Changes the grouping and, with it, whose credentials and computers the ' +
-          'thread uses: the top conversation above it, or its own once no longer nested. ' +
-          'Runtime and messages stay.',
+          'below the thread. A thread uses the credentials, computers and mode of the top conversation ' +
+          'above it, or its own when not nested. A move that would change whose is refused, unless ' +
+          'they become the ones this conversation uses; the owner can make it in the app. Runtime and messages stay.',
         inputSchema: toolInputJsonSchema(setParent),
       },
     ],
@@ -235,7 +234,7 @@ export function threadToolModule(
           if (!parsed.success) return toolError(parsed.error.message)
           if (refused) return toolError(refused)
 
-          return presentedByRuntime(publish, ctx, 'create_thread', parsed.data, () =>
+          return presentedByRuntime(publish, ctx, 'create_thread', () =>
             createAgentThread(ctx, parsed.data.prompt, parsed.data.title, parsed.data),
           )
         },
@@ -246,7 +245,7 @@ export function threadToolModule(
           if (!parsed.success) return toolError(parsed.error.message)
           if (refused) return toolError(refused)
 
-          return presentedByRuntime(publish, ctx, 'send_message_to_thread', parsed.data, () =>
+          return presentedByRuntime(publish, ctx, 'send_message_to_thread', () =>
             sendAgentThreadMessage(ctx, parsed.data.threadId, parsed.data.prompt),
           )
         },

@@ -28,6 +28,8 @@ export const deviceApi = {
   ) => window.api.localRuntimeSetCustomProvider(provider, value, instanceId),
   localRuntimeSetCustomAgent: (value: CustomAgentInput | null) =>
     window.api.localRuntimeSetCustomAgent(value),
+  localRuntimeAllowRemoteCustomAgent: (allowed: boolean) =>
+    window.api.localRuntimeAllowRemoteCustomAgent(allowed),
   localRuntimeCheckCustomProvider: (
     provider: CustomProviderAgent,
     value: CustomProviderInput,
@@ -104,8 +106,24 @@ export const deviceApi = {
     provider: LocalAgentProvider,
     label?: string,
   ) => window.api.boxCreateAgent(deviceId, teamId, provider, label),
+  boxSetCustomAgent: (deviceId: string, teamId: string, agent: CustomAgentInput) =>
+    window.api.boxSetCustomAgent(deviceId, teamId, agent),
   boxRemoveAgent: (deviceId: string, teamId: string, instanceId: string, offline = false) =>
     window.api.boxRemoveAgent(deviceId, teamId, instanceId, offline),
+  boxCustomProvider: (deviceId: string, teamId: string, agent: string) =>
+    window.api.boxCustomProvider(deviceId, teamId, agent),
+  boxSetCustomProvider: (
+    deviceId: string,
+    teamId: string,
+    agent: string,
+    value: CustomProviderInput | null,
+  ) => window.api.boxSetCustomProvider(deviceId, teamId, agent, value),
+  boxCheckCustomProvider: (
+    deviceId: string,
+    teamId: string,
+    agent: string,
+    value: CustomProviderInput,
+  ) => window.api.boxCheckCustomProvider(deviceId, teamId, agent, value),
   boxVaultTokens: (deviceId: string, teamId: string, instanceId?: string) =>
     window.api.boxVaultTokens(deviceId, teamId, instanceId),
   boxUseVaultToken: (
@@ -139,5 +157,6 @@ export const deviceApi = {
   boxUsageHistory: (teamId: string, range: '1d' | '7d' | '30d') =>
     window.api.boxUsageHistory(teamId, range),
   boxBillingPage: (teamId: string, vcpus?: number) => window.api.boxBillingPage(teamId, vcpus),
+  boxPlans: (teamId: string, lang: string) => window.api.boxPlans(teamId, lang),
   boxBillingSummary: (teamId: string) => window.api.boxBillingSummary(teamId),
 }

@@ -24,9 +24,9 @@ sleeps.
     Linux). Your laptop's card is labeled **This computer**.
   </Step>
   <Step title="Choose a runtime">
-    Choose **+** on the card. The **New runtime** menu lists Claude Code,
-    Codex, Antigravity and the other runtimes. Nuphos installs the tool if it
-    is missing.
+    Choose **Add account** on the card. Pick Claude Code or Codex, or open
+    **More runtimes** for Antigravity and the others, then choose
+    **Continue**. Nuphos installs the tool if it is missing.
   </Step>
   <Step title="Sign in">
     Follow the sign-in page that opens and approve access with your provider
@@ -38,9 +38,10 @@ You'll know it worked when the runtime shows **Online** on the card and you can
 pick it in the message box of a new Task.
 
 Nuphos keeps each runtime's settings apart from your own terminal setup. Grok Build,
-DeepSeek Harness, Hermes Agent, Cursor, CodeBuddy and MiniMax Code on your own computer
+DeepSeek Harness, Hermes Agent, Cursor and CodeBuddy on your own computer
 start signed in only if the terminal tool was already signed in the first time Nuphos set up the
-agents on this computer: they link only its login file. One you add later with **+** starts signed
+agents on this computer: they link only its login file, and Hermes Agent also copies the
+[model settings](/runtimes/hermes#reusing-your-terminal-sign-in). One you add later with **Add account** starts signed
 out: if the terminal tool is signed in and the card no longer has the runtime Nuphos set up from
 it, you can choose **Use this computer's sign-in** while adding; otherwise sign in inside
 Nuphos. DeepSeek
@@ -50,9 +51,10 @@ is on a custom provider such as Ollama, and the key of that provider is saved in
 Harness, Nuphos uses that provider and model instead. Ollama ignores the key, but DeepSeek
 Harness needs one, so save any value. Signing
 out in Nuphos removes that link and never touches your terminal's login. Nuphos does not link it again on its own. To use the terminal sign-in again, remove
-the runtime, add it with **+** and choose **Use this computer's sign-in**. Other tools may
-ask you to sign in even if they are already signed in in your terminal, and so do Cursor
-and MiniMax Code when they keep the login in the OS keychain instead of a file. Pi,
+the runtime, add it with **Add account** and choose **Use this computer's sign-in**. Other tools may
+ask you to sign in even if they are already signed in in your terminal, and so does Cursor
+when it keeps the login in the OS keychain instead of a file. MiniMax Code always needs its
+own sign-in in Nuphos. Pi,
 Claude Code and Codex reuse part of your terminal setup instead; see [Pi](/runtimes/pi),
 [Claude Code](/runtimes/claude-code) and [Codex](/runtimes/codex).
 

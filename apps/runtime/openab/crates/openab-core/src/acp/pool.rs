@@ -145,6 +145,22 @@ fn with_spawn_env(
     serde_json::Value::Object(meta)
 }
 
+/// The meta of a session that replaces a lost one. `ai.nuphos/runtimeDefaults` names what the
+/// lost one ran, which may be a model it fell back to, so a client that picked another one also
+/// sends `ai.nuphos/replacementDefaults`.
+fn for_replacement(mut meta: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    if let Some(pick) = meta
+        .as_ref()
+        .and_then(|meta| meta.get("ai.nuphos/replacementDefaults"))
+        .cloned()
+    {
+        if let Some(meta) = meta.as_mut() {
+            meta["ai.nuphos/runtimeDefaults"] = pick;
+        }
+    }
+    meta
+}
+
 /// One agent process, started and initialized before any session needs it (#5158).
 /// It is no session's yet, so it counts against no limit; dropping it kills its group.
 struct Spare {
@@ -333,6 +349,15 @@ fn warn_force_evicting_hung(
 /// forwards, which is the only honest signal available without the mutex.
 pub(crate) const AGENT_RELAY_GRACE_SECS: u64 = 120;
 
+/// How long a prompt waits for a busy connection before it goes on with the running agent.
+const CONTEXT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A changed context that the running agent does not have yet. Names the reason, never values.
+fn log_context_kept(thread_id: &str, reason: &str) {
+    let thread_id = crate::redact::redact_session_ids(thread_id);
+    info!(%thread_id, reason, "MCP servers or env changed, keeping the running session");
+}
+
 /// True while the relay stamp is fresh enough that an agent-initiated turn is
 /// still streaming through the idle subscriber.
 ///
@@ -455,7 +480,8 @@ pub(crate) const ACP_RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// The agent does not hold this session, whether a prompt, a setting or a `session/load` asked.
 /// ACP says "resource not found"; claude-agent-acp throws a plain "Session not found", which the
-/// ACP SDK relays as an internal error; codex-acp names the session in its own wording.
+/// ACP SDK relays as an internal error, and says when the session it holds has ended; codex-acp
+/// names the session in its own wording.
 pub(crate) fn session_lost(err: &JsonRpcError) -> bool {
     if err.code == ACP_RESOURCE_NOT_FOUND
         || (err.code == -32603 && err.data_message().as_deref() == Some("Session not found"))
@@ -465,10 +491,20 @@ pub(crate) fn session_lost(err: &JsonRpcError) -> bool {
     let text = load_error_text(err);
     // The rollout phrase is unambiguous, whatever code codex-acp relays it under.
     text.contains(CODEX_MISSING_THREAD_PHRASE)
+        || (err.code == -32603 && text.contains(CLAUDE_ENDED_SESSION_PHRASE))
         // -32602 is also what an agent says about a genuinely malformed request, so there the
         // wording itself has to name the session.
         || (err.code == INVALID_PARAMS
             && SESSION_GONE_PHRASES.iter().any(|phrase| text.contains(phrase)))
+}
+
+/// codex-acp's answer while Codex cannot look up the ChatGPT account's workspace. It says nothing
+/// about the saved session, and a `session/new` would only wait on the same lookup.
+fn account_lookup_failed(err: &AcpRequestError) -> bool {
+    matches!(err, AcpRequestError::Agent(err) if err.data_message().is_some_and(|detail| {
+        detail.contains("workspace routing discovery failed")
+            || detail.contains("workspace routing discovery timed out")
+    }))
 }
 
 /// JSON-RPC "invalid params" (`-32602`), which codex-acp also uses for `Unknown session: <id>`.
@@ -477,6 +513,9 @@ const INVALID_PARAMS: i64 = -32602;
 /// codex's app-server, relayed by codex-acp as an internal error, when it has no rollout
 /// (transcript) for the thread it was asked to resume.
 const CODEX_MISSING_THREAD_PHRASE: &str = "no rollout found";
+
+/// claude-agent-acp, relayed as an internal error, for a session whose SDK stream has ended.
+const CLAUDE_ENDED_SESSION_PHRASE: &str = "claude agent session has ended";
 
 /// Wording an agent uses when the session it was asked about does not exist. Matched
 /// case-insensitively against the error's message and its `data` detail, because the phrasing is
@@ -1059,46 +1098,49 @@ impl SessionPool {
 
     /// Removes an idle live connection whose MCP declaration or env is out of date, keeping its
     /// native session resumable and its admission slot for the replacement spawn.
-    /// Returns that session id, or `None` and leaves the agent running when nothing changed,
-    /// it cannot resume its session, or a turn is still live.
+    /// Returns that session id, or leaves the agent running: `Err(None)` when nothing changed,
+    /// `Err(Some(reason))` when something did but it cannot resume its session or may be busy.
     async fn suspend_for_context_change(
         &self,
         thread_id: &str,
         handle: &Arc<Mutex<AcpConnection>>,
         declared: &[serde_json::Value],
         session_meta: Option<&serde_json::Value>,
-    ) -> Option<String> {
+    ) -> Result<String, Option<&'static str>> {
         let mut state = self.state.write().await;
-        let conn = handle.try_lock().ok()?;
-        let sid = conn.acp_session_id.clone()?;
-        // Without session/load the replacement would start a new conversation.
-        if !conn.supports_load_session
-            || !(mcp_declaration_changed(&conn.mcp_servers, declared)
-                || env_changed(conn.stable_env.as_ref(), session_meta))
-        {
-            return None;
+        let conn = handle.try_lock().map_err(|_| Some("lock_busy"))?;
+        let env_stale = env_changed(conn.stable_env.as_ref(), session_meta);
+        if !(env_stale || mcp_declaration_changed(&conn.mcp_servers, declared)) {
+            return Err(None);
         }
+        // Without session/load the replacement would start a new conversation.
+        if !conn.supports_load_session {
+            return Err(Some("no_load_session"));
+        }
+        let sid = conn.acp_session_id.clone().ok_or(None)?;
         drop(conn);
         let activity = state.activity.get(thread_id).map(Arc::as_ref);
-        if candidate_in_flight(activity)
-            || candidate_relaying(
-                activity,
-                std::time::Duration::from_secs(AGENT_RELAY_GRACE_SECS),
-            )
-            || candidate_awaiting_permission(
-                activity,
-                std::time::Duration::from_secs(self.hung_threshold_secs),
-            )
-        {
-            return None;
+        // The relay grace only guesses at a live agent turn. A changed env does not wait it
+        // out while the agent's state says none is running.
+        let env_stale_at_rest = env_stale && activity.is_some_and(|a| a.execution.is_at_rest());
+        if candidate_in_flight(activity) {
+            return Err(Some("in_flight"));
         }
-        remove_if_same_handle(&mut state.active, thread_id, handle)?;
+        let grace = std::time::Duration::from_secs(AGENT_RELAY_GRACE_SECS);
+        if !env_stale_at_rest && candidate_relaying(activity, grace) {
+            return Err(Some("relaying"));
+        }
+        let hung = std::time::Duration::from_secs(self.hung_threshold_secs);
+        if candidate_awaiting_permission(activity, hung) {
+            return Err(Some("permission_pending"));
+        }
+        remove_if_same_handle(&mut state.active, thread_id, handle).ok_or(None)?;
         info!(thread_id = %crate::redact::redact_session_ids(thread_id), "MCP servers or env changed, respawning idle session");
         suspend_entry(&mut state, thread_id, &sid);
         let mapping = self.snapshot_mapping(&state.persisted);
         drop(state);
         self.save_mapping(mapping).await;
-        Some(sid)
+        Ok(sid)
     }
 
     /// Drops a thread's connection but keeps its session id, so the next `get_or_create`
@@ -1106,14 +1148,11 @@ impl SessionPool {
     /// For an agent that no longer holds the session its process still runs.
     pub async fn suspend_session(&self, thread_id: &str) {
         let mut state = self.state.write().await;
-        let Some(handle) = state.active.remove(thread_id) else {
+        let Some(_handle) = state.active.remove(thread_id) else {
             return;
         };
-        let sid = handle
-            .try_lock()
-            .ok()
-            .and_then(|conn| conn.acp_session_id.clone());
-        if let Some(sid) = sid {
+        // From the pool's own record: a waiting prompt may hold the connection.
+        if let Some(sid) = state.persisted.get(thread_id).cloned() {
             info!(thread_id = %crate::redact::redact_session_ids(thread_id), "agent lost its session, restoring it");
             suspend_entry(&mut state, thread_id, &sid);
             let mapping = self.snapshot_mapping(&state.persisted);
@@ -1143,10 +1182,27 @@ impl SessionPool {
         restore_only: bool,
     ) -> Result<bool, SessionStartError> {
         let working_dir_override = working_dir_override.or_else(|| meta_working_dir(session_meta));
+        let began = std::time::Instant::now();
+        // A prompt waits out a short hold so that the check below can read the connection,
+        // as its send queues behind the same lock. Nothing is read or held across the wait:
+        // the session may be replaced or removed meanwhile.
+        if session_meta.is_some() && !restore_only {
+            let busy = self.state.read().await.active.get(thread_id).cloned();
+            if let Some(handle) = busy {
+                let _ = tokio::time::timeout(CONTEXT_LOCK_WAIT, handle.lock()).await;
+            }
+        }
         let credentials_lock = self.credentials_lock(thread_id);
         let credentials_guard = Arc::clone(&credentials_lock).lock_owned().await;
-        let create_gate = {
+        let (create_gate, context_changed) = {
             let mut state = self.state.write().await;
+            // Against the last prompt: a busy connection cannot say what it started with.
+            let last_servers = state.session_mcp_servers.get(thread_id);
+            let last_meta = state.session_meta.get(thread_id);
+            let last_env = super::connection::meta_stable_env(last_meta);
+            let context_changed = !restore_only
+                && (last_servers.is_some_and(|last| mcp_declaration_changed(last, mcp_servers))
+                    || env_changed(last_env.as_ref(), session_meta));
             if restore_only
                 && !state.persisted.contains_key(thread_id)
                 && !state.active.contains_key(thread_id)
@@ -1170,7 +1226,8 @@ impl SessionPool {
                         .insert(thread_id.to_string(), meta.clone());
                 }
             }
-            get_or_insert_gate(&mut state.creating, thread_id)
+            let gate = get_or_insert_gate(&mut state.creating, thread_id);
+            (gate, context_changed)
         };
         // A live agent keeps its spawn-time env; credentials reach it through
         // these files, refreshed on every prompt.
@@ -1204,6 +1261,9 @@ impl SessionPool {
             // Lock held = busy streaming = alive (same convention as
             // has_active_session); cleanup_idle owns hung recovery.
             let Ok(conn) = handle.try_lock() else {
+                if context_changed {
+                    log_context_kept(thread_id, "lock_busy");
+                }
                 return Ok(false);
             };
             if conn.alive() {
@@ -1215,13 +1275,18 @@ impl SessionPool {
                 if restore_only {
                     return Ok(false);
                 }
-                let Some(sid) = self
+                let suspended = self
                     .suspend_for_context_change(thread_id, &handle, mcp_servers, session_meta)
-                    .await
-                else {
-                    return Ok(false);
-                };
-                saved_session_id = Some(sid);
+                    .await;
+                match suspended {
+                    Ok(sid) => saved_session_id = Some(sid),
+                    Err(kept) => {
+                        if let Some(reason) = kept {
+                            log_context_kept(thread_id, reason);
+                        }
+                        return Ok(false);
+                    }
+                }
             } else if saved_session_id.is_none() {
                 saved_session_id = conn.acp_session_id.clone();
             }
@@ -1447,32 +1512,32 @@ impl SessionPool {
         let mut new_conn = match spare {
             Some(conn) => conn,
             None => {
-                spawn_initialized(
-                    &AgentCommand {
-                        command: &self.config.command,
-                        args: &self.config.args,
-                        working_dir: &effective_workdir,
-                        env: &spawn_env,
-                        inherit_env: &self.config.inherit_env,
-                    },
-                    &LOCKED_STATE_RETRY_DELAYS,
+                let agent = AgentCommand {
+                    command: &self.config.command,
+                    args: &self.config.args,
+                    working_dir: &effective_workdir,
+                    env: &spawn_env,
+                    inherit_env: &self.config.inherit_env,
+                };
+                self.unless_stopped(
+                    thread_id,
+                    began,
+                    spawn_initialized(&agent, &LOCKED_STATE_RETRY_DELAYS),
                 )
-                .await?
+                .await??
             }
         };
 
         let mut resumed = false;
         if let Some(ref sid) = saved_session_id {
             if new_conn.supports_load_session {
-                match new_conn
-                    .session_load(
-                        sid,
-                        &effective_workdir,
-                        &session_mcp_servers,
-                        session_meta.as_ref(),
-                    )
-                    .await
-                {
+                let load = new_conn.session_load(
+                    sid,
+                    &effective_workdir,
+                    &session_mcp_servers,
+                    session_meta.as_ref(),
+                );
+                match self.unless_stopped(thread_id, began, load).await? {
                     Ok(()) => {
                         info!(thread_id = %crate::redact::redact_session_ids(thread_id), session_id = %crate::redact::redact_session_ids(sid), "session resumed via session/load");
                         resumed = true;
@@ -1482,7 +1547,8 @@ impl SessionPool {
                             .context("Could not restore the saved native session")
                             .into());
                     }
-                    // Whatever the reason, the turn continues in a new session: failing it instead
+                    Err(e) if account_lookup_failed(&e) => return Err(e.into()),
+                    // Whatever else the reason, the turn continues in a new session: failing it instead
                     // only leaves the user stuck, since every next turn meets the same saved
                     // session. `session_reset` below tells them the saved context was dropped.
                     Err(e) => {
@@ -1497,20 +1563,26 @@ impl SessionPool {
             if restore_only {
                 return Err(anyhow!("Agent does not support restoring the saved session").into());
             }
-            new_conn
-                .session_new(
-                    &effective_workdir,
-                    &session_mcp_servers,
-                    session_meta.as_ref(),
-                )
-                .await?;
+            // A restored session or a stale live entry that cannot be resumed: either way the
+            // caller is continuing after an unexpected session loss.
+            let replaces = had_existing || saved_session_id.is_some();
+            let session_meta = if replaces {
+                for_replacement(session_meta)
+            } else {
+                session_meta
+            };
+            let new = new_conn.session_new(
+                &effective_workdir,
+                &session_mcp_servers,
+                session_meta.as_ref(),
+            );
+            self.unless_stopped(thread_id, began, new).await??;
 
-            // Surface the reset banner both for restored sessions and for stale
-            // live entries that died before we could recover a resumable
-            // session id. In both cases the caller is continuing after an
-            // unexpected session loss.
-            if had_existing || saved_session_id.is_some() {
+            if replaces {
                 new_conn.session_reset = true;
+                new_conn.refuse_reset_prompt = session_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta["ai.nuphos/refuseReplacedPrompt"] == true);
             }
         }
 
@@ -1797,6 +1869,25 @@ impl SessionPool {
         };
         let mut conn = conn.lock().await;
         conn.get_usage().await
+    }
+
+    /// Runs one step of starting an agent, dropping it if Stop is asked after `began`.
+    /// The agent has no session to cancel yet, so dropping it ends its process.
+    async fn unless_stopped<T>(
+        &self,
+        thread_id: &str,
+        began: std::time::Instant,
+        step: impl std::future::Future<Output = T>,
+    ) -> Result<T> {
+        let stopped = async {
+            while !self.stopped_since(thread_id, began).await {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            output = step => Ok(output),
+            () = stopped => Err(anyhow!("Stopped before the agent started")),
+        }
     }
 
     /// Cancel the current in-flight operation for a session.
@@ -2629,6 +2720,100 @@ mod tests {
         assert!(!pool.stopped_since("acp:opening", later).await);
     }
 
+    /// An agent that is still starting has no session to cancel: Stop ends its process instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_ends_an_agent_that_is_still_initializing() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = dir.path().join("asked");
+        let pool = std::sync::Arc::new(super::SessionPool::new(
+            crate::config::AgentConfig {
+                command: "/bin/sh".into(),
+                // Reads `initialize` and never answers it.
+                args: vec!["-c".into(), "read line; echo $$ > asked; read line".into()],
+                working_dir: dir.path().display().to_string(),
+                ..Default::default()
+            },
+            1,
+            60,
+            HashMap::new(),
+        ));
+        let key = "acp:stopped-while-initializing";
+
+        let (started, ()) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                pool.get_or_create(key, None, &[], None),
+            ),
+            async {
+                while std::fs::read_to_string(&asked).map_or(true, |pid| pid.trim().is_empty()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert!(pool.cancel_session(key).await.is_err());
+            }
+        );
+
+        assert!(started.expect("Stop should end the start").is_err());
+        let pid: i32 = std::fs::read_to_string(&asked).unwrap().trim().parse().unwrap();
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the agent that was starting is still running");
+    }
+
+    /// A failed account lookup is not a lost session: the turn fails after one attempt, and the
+    /// next one still resumes the saved session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_account_lookup_keeps_the_saved_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+reply() {
+  read -r line || exit 0
+  printf '%s\n' "$line" >> asked
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"
+}
+reply '"result":{"agentCapabilities":{"loadSession":true}}'
+reply '"error":{"code":-32603,"message":"Internal error","data":{"details":"workspace routing discovery timed out"}}'
+reply '"result":{"sessionId":"replacement"}'
+read -r line
+"#;
+        let pool = super::SessionPool::new(
+            crate::config::AgentConfig {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                working_dir: dir.path().display().to_string(),
+                ..Default::default()
+            },
+            1,
+            60,
+            HashMap::new(),
+        );
+        let key = "acp:account-lookup";
+        pool.state
+            .write()
+            .await
+            .suspended
+            .insert(key.into(), "saved".into());
+
+        let error = pool
+            .get_or_create(key, None, &[], None)
+            .await
+            .expect_err("the lookup failure should fail the turn");
+
+        assert!(error.to_string().contains("discovery timed out"), "{error}");
+        let asked = std::fs::read_to_string(dir.path().join("asked")).unwrap();
+        assert!(!asked.contains("session/new"), "{asked}");
+        assert_eq!(
+            pool.state.read().await.suspended.get(key).map(String::as_str),
+            Some("saved")
+        );
+    }
+
     /// The happy path still mints exactly once, for the right channel.
     #[tokio::test]
     async fn a_successful_facade_config_write_mints_one_token() {
@@ -2645,6 +2830,202 @@ mod tests {
 
         assert_eq!(token.as_deref(), Some("token-xyz"));
         assert_eq!(counting.minted.lock().unwrap().as_slice(), ["acp_x"]);
+    }
+
+    /// A prompt that carries a new setting gets an agent started with it, unless the agent's state
+    /// reads active or a permission request is pending.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_env_is_applied_once_the_agent_reports_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+echo start >> starts
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) result='{"agentCapabilities":{"loadSession":true}}' ;;
+    *) result='{"sessionId":"saved"}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+        let pool = super::SessionPool::new(
+            crate::config::AgentConfig {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                working_dir: dir.path().display().to_string(),
+                ..Default::default()
+            },
+            1,
+            60,
+            HashMap::new(),
+        );
+        let key = "acp:changed-setting";
+        let meta = |value: &str| {
+            serde_json::json!({"claudeCode": {"options": {"env": {"SETTING": value}}}})
+        };
+        let starts = || {
+            std::fs::read_to_string(dir.path().join("starts"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        pool.get_or_create(key, None, &[], Some(&meta("1")))
+            .await
+            .unwrap();
+        let activity = pool.state.read().await.activity[key].clone();
+        // The agent's last turn of its own streamed moments ago.
+        activity.mark_agent_relay();
+
+        activity.execution.set("active");
+        pool.get_or_create(key, None, &[], Some(&meta("2")))
+            .await
+            .unwrap();
+        assert_eq!(starts(), 1, "a live turn keeps its agent");
+
+        activity.execution.set("idle");
+        activity.begin_agent_permission_wait();
+        pool.get_or_create(key, None, &[], Some(&meta("2")))
+            .await
+            .unwrap();
+        assert_eq!(starts(), 1, "a pending decision keeps its agent");
+
+        activity.end_agent_permission_wait();
+        pool.get_or_create(key, None, &[], Some(&meta("2")))
+            .await
+            .unwrap();
+        assert_eq!(starts(), 2);
+    }
+
+    /// A pool over a fake agent that logs each process it starts and each request it gets.
+    #[cfg(unix)]
+    fn logging_pool(dir: &std::path::Path) -> super::SessionPool {
+        let script = r#"
+echo start >> starts
+while read -r line; do
+  printf '%s\n' "$line" >> requests
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) result='{"agentCapabilities":{"loadSession":true}}' ;;
+    *) result='{"sessionId":"saved"}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+        let mut pool = super::SessionPool::new(
+            crate::config::AgentConfig {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                working_dir: dir.display().to_string(),
+                ..Default::default()
+            },
+            1,
+            60,
+            HashMap::new(),
+        );
+        // Not the mapping files under HOME, which outlive a test run.
+        pool.state = std::sync::Arc::new(tokio::sync::RwLock::new(empty_pool_state()));
+        pool.mapping_path = dir.join("thread_map.json");
+        pool.meta_path = dir.join("session_meta.json");
+        pool.credentials_root = dir.join("credentials");
+        pool
+    }
+
+    #[cfg(unix)]
+    fn setting(value: &str) -> serde_json::Value {
+        serde_json::json!({"claudeCode": {"options": {"env": {"SETTING": value}}}})
+    }
+
+    #[cfg(unix)]
+    fn lines_with(path: std::path::PathBuf, text: &str) -> usize {
+        let log = std::fs::read_to_string(path).unwrap();
+        log.lines().filter(|line| line.contains(text)).count()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_env_waits_out_a_briefly_busy_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = logging_pool(dir.path());
+        let key = "acp:busy-connection";
+        let starts = || lines_with(dir.path().join("starts"), "start");
+        pool.get_or_create(key, None, &[], Some(&setting("1")))
+            .await
+            .unwrap();
+        let handle = pool.state.read().await.active[key].clone();
+
+        // A hold longer than the limit: the turn goes on with the running agent.
+        let held = handle.clone().lock_owned().await;
+        tokio::time::pause();
+        pool.get_or_create(key, None, &[], Some(&setting("2")))
+            .await
+            .unwrap();
+        tokio::time::resume();
+        assert_eq!(starts(), 1);
+        drop(held);
+
+        let held = handle.clone().lock_owned().await;
+        drop(handle);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(held);
+        });
+        pool.get_or_create(key, None, &[], Some(&setting("3")))
+            .await
+            .unwrap();
+        assert_eq!(starts(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_env_is_applied_to_an_interrupted_agent_and_keeps_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = logging_pool(dir.path());
+        let key = "acp:interrupted-agent";
+        pool.get_or_create(key, None, &[], Some(&setting("1")))
+            .await
+            .unwrap();
+        let activity = pool.state.read().await.activity[key].clone();
+        activity.mark_agent_relay();
+        activity.execution.set("interrupted");
+
+        pool.get_or_create(key, None, &[], Some(&setting("2")))
+            .await
+            .unwrap();
+
+        assert_eq!(lines_with(dir.path().join("starts"), "start"), 2);
+        let requests = |method: &str| lines_with(dir.path().join("requests"), method);
+        assert_eq!(requests(r#""session/new""#), 1);
+        assert_eq!(requests(r#""session/load""#), 1);
+        let handle = pool.state.read().await.active[key].clone();
+        let session = handle.lock().await.acp_session_id.clone();
+        assert_eq!(session.as_deref(), Some("saved"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_removed_while_a_prompt_waits_is_loaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = logging_pool(dir.path());
+        let key = "acp:removed-while-waiting";
+        pool.get_or_create(key, None, &[], Some(&setting("1")))
+            .await
+            .unwrap();
+        let held = pool.state.read().await.active[key].clone().lock_owned().await;
+
+        let meta = setting("2");
+        let (prompt, ()) = tokio::join!(
+            pool.get_or_create(key, None, &[], Some(&meta)),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                drop(held);
+                pool.suspend_session(key).await;
+            }
+        );
+
+        prompt.unwrap();
+        assert!(pool.state.read().await.active.contains_key(key));
+        assert_eq!(lines_with(dir.path().join("requests"), r#""session/load""#), 1);
     }
 
     #[test]
@@ -3138,6 +3519,12 @@ mod tests {
             agent_error(-32002, "Resource not found: sess_1", None),
             // claude-agent-acp: a plain "Session not found", relayed as an internal error.
             agent_error(-32603, "Internal error", Some("Session not found")),
+            // claude-agent-acp: its session's SDK stream has ended.
+            agent_error(
+                -32603,
+                "Internal error: The Claude Agent session has ended. Please start a new session.",
+                None,
+            ),
             // codex-acp: invalid params that names the session.
             agent_error(-32602, "Invalid params: Unknown session: sess_1", None),
             agent_error(-32602, "INVALID PARAMS: UNKNOWN SESSION: sess_1", None),

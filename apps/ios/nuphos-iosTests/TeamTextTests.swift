@@ -45,11 +45,62 @@ enum TeamTextTests {
         #expect(answer["n"] as? Int == 3)
     }
 
+    @Test static func whatAToolIsGivenIsSealedAroundTheIdsAndNamesTheServerNeeds() throws {
+        let message = try json("""
+        {"parts":[
+         {"type":"tool-post","input":{"channelId":"c-1","text":"SECRET one","count":2}},
+         {"type":"tool-mcp","input":{"server":"nuphos","tool":"channel_post","arguments":{"channelId":"c-1","text":"SECRET two"}}},
+         {"type":"tool-run","input":{"channelId":"SECRET, not an id","tool":"SECRET three"}}]}
+        """)
+        let sent = try text.sealMessage(message, in: "s-1")
+        #expect(try !written(sent).contains("SECRET"))
+        let inputs = try #require((sent as? [String: Any])?["parts"] as? [[String: Any]]).compactMap { $0["input"] as? [String: Any] }
+        #expect(inputs[0]["channelId"] as? String == "c-1" && inputs[0]["count"] as? Int == 2)
+        #expect(inputs[1]["server"] as? String == "nuphos" && inputs[1]["tool"] as? String == "channel_post")
+        #expect((inputs[1]["arguments"] as? [String: Any])?["channelId"] as? String == "c-1")
+        #expect(text.open(sent, in: "s-1") as? NSDictionary == message as? NSDictionary)
+    }
+
+    @Test static func anObjectKeptUnderWordsIsSealedWhole() throws {
+        let sent = try text.sealMessage(
+            try json(#"{"parts":[{"type":"tool-ask","output":{"answers":{"Which SECRET?":"SECRET"},"ok":true}}]}"#), in: "s-1")
+        #expect(try !written(sent).contains("SECRET"))
+        let back = try written(text.open(sent, in: "s-1"))
+        #expect(back.contains(#""answers":"{\"Which SECRET?\":\"SECRET\"}""#) && back.contains(#""ok":true"#))
+    }
+
+    @Test static func aNameOpensWhereverItIsQuotedAndAloneWithoutAConversation() throws {
+        let name = try text.sealName("Ada")
+        #expect(name.hasPrefix("sealed-for:name:e2e1.2."))
+        #expect(open(name) == "Ada")
+        let words = try sealed("words")
+        let row = text.open([["title": name, "said": "\(name): hi", "text": words]], in: nil) as? NSArray
+        #expect(row == [["title": "Ada", "said": "Ada: hi", "text": words]])
+    }
+
     @Test static func whatAMemorySaysIsLeftOut() throws {
         let sent = try text.sealMessage(
             try json(#"{"parts":[{"type":"memory-ingest","id":"i","text":"SECRET","memories":["SECRET"],"labels":["SECRET"]}]}"#), in: "s-1")
         #expect(try !written(sent).contains("SECRET"))
         #expect(((sent as? [String: Any])?["parts"] as? [[String: Any]])?.first?.keys.sorted() == ["id", "text", "type"])
+    }
+
+    @Test static func onlyWhatTheServerReadsOfAMessageLeaves() throws {
+        let sent = try text.sealMessage(try json("""
+        {"id":"m-1","role":"user","turnOrigin":"user","feedback":"SECRET","reactions":[{"names":["SECRET"]}],
+         "metadata":{"turnKind":"steer","sender":{"displayName":"SECRET"},"mentions":[{"id":"u-1","displayName":"SECRET"}]},"parts":[
+         {"type":"tool-read","toolCallId":"c-1","state":"output-available","title":"SECRET","callProviderMetadata":{"a":"SECRET"},
+          "approval":{"id":"a-1","approved":true,"reason":"SECRET"},"output":"SECRET"},
+         {"type":"text","text":"SECRET","providerMetadata":{"a":"SECRET"}},
+         {"type":"source-url","url":"https://SECRET","title":"SECRET"},{"type":"file","url":"data:,SECRET","filename":"SECRET"}]}
+        """), in: "s-1")
+        #expect(try !written(sent).contains("SECRET"))
+        let back = text.open(sent, in: "s-1") as? NSDictionary
+        #expect(try back == json("""
+        {"id":"m-1","role":"user","turnOrigin":"user","metadata":{"turnKind":"steer","mentions":[{"id":"u-1"}]},"parts":[
+         {"type":"tool-read","toolCallId":"c-1","state":"output-available","approval":{"id":"a-1","approved":true},"output":"SECRET"},
+         {"type":"text","text":"SECRET"},{"type":"file"}]}
+        """) as? NSDictionary)
     }
 
     @Test static func aStreamedReplyAndTextAroundItOpenUnderEitherKey() throws {

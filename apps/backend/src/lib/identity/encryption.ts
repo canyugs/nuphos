@@ -85,6 +85,10 @@ const SEALED_TITLE = new RegExp(`^${TITLE}e2e1\\.[1-9]\\d{0,3}\\.[\\w-]{59,900}$
  */
 export const isSealedTitle = (value?: string): boolean => SEALED_TITLE.test(value ?? '')
 
+/** Words of any length sealed as a title is, such as a question card's, which shows in lists and chats too. */
+export const isSealedName = (value: unknown): value is string =>
+  typeof value === 'string' && value.startsWith(TITLE) && SEALED_TEXT.test(value)
+
 /** `title` cut to `max` characters by `cut`, unless it is sealed. */
 export const cutTitle = (title: string, max: number, cut = (text: string) => text.slice(0, max)) =>
   title.length > max && !isSealedTitle(title) ? cut(title) : title
@@ -92,6 +96,19 @@ export const cutTitle = (title: string, max: number, cut = (text: string) => tex
 /** `text` cut to `max`, unless it holds sealed text: a cut envelope opens on no device. */
 export function cutUnsealed(text: string, max: number): string {
   return text.search(ENVELOPE_RUNS) < 0 ? text.slice(0, max) : text
+}
+
+/** Where a cut at `from` keeps sealed text whole: at the next envelope after the one it would split. */
+export function outsideEnvelopes(text: string, from: number): number {
+  for (const { index, 0: run } of text.matchAll(ENVELOPE_RUNS)) {
+    if (index >= from || from >= index + run.length) continue
+    // One that names its conversation loses that name with its start, so it goes whole.
+    const next = run.startsWith('e2e1.') ? run.indexOf('e2e1.', from - index) : -1
+
+    return next < 0 ? index + run.length : index + next
+  }
+
+  return from
 }
 
 /** Whether `text` ends in an envelope. It must go out whole: no part of it opens on its own. */

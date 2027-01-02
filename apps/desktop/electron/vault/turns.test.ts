@@ -1,11 +1,35 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
+import fs, { mkdtempSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { mock, test } from 'node:test'
 
-import { UNREADABLE, openField, sealField } from './envelope.ts'
-import { sealingTurns } from './turns.ts'
+import { DISK_FULL } from '../../../backend/src/lib/claude-code-preview/failure-words.ts'
+import * as scan from '../../../backend/src/lib/secrets/scan-sync.ts'
+
+import { UNREADABLE, openField, sealField, sealName } from './envelope.ts'
+import { sealedTeams } from './sealed-teams.ts'
 
 import type { SocketEvent, SocketLike } from '../main/local-runtime/tunnel-streams.ts'
+
+// Every text the scan for keys reads.
+const scanned: string[] = []
+
+mock.module('../../../backend/src/lib/secrets/scan-sync.ts', {
+  namedExports: {
+    ...scan,
+    redactTokenShapesSync: (text: string) => {
+      scanned.push(text)
+
+      return scan.redactTokenShapesSync(text)
+    },
+  },
+})
+const { sealingTurns } = await import('./turns.ts')
+const { sealedCall } = await import('./computer-call.ts')
+const { noteAnswer } = await import('./device-settings.ts')
 
 const KEY = randomBytes(32)
 const TEAM = 'team-1'
@@ -27,7 +51,9 @@ const JWT = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.${'a'.repeat(20)}.${'b'.repeat
 
 const ES256 = `${Buffer.from('{"alg":"ES256","typ":"JWT","kid":"made-up"}').toString('base64url')}.${'a'.repeat(20)}.${'b'.repeat(20)}`
 
-function setup(keys = async () => new Map([[1, KEY]])) {
+const folder = () => mkdtempSync(path.join(tmpdir(), 'sealed-teams-'))
+
+function setup(keys = async () => new Map([[1, KEY]]), teamId = TEAM, dir = folder()) {
   const sent: unknown[] = []
   const out: unknown[] = []
   const handlers = new Map<string, ((event: SocketEvent) => void)[]>()
@@ -37,7 +63,7 @@ function setup(keys = async () => new Map([[1, KEY]])) {
     close: () => handlers.get('close')?.forEach((h) => h({})),
     addEventListener: (type, h) => handlers.set(type, [...(handlers.get(type) ?? []), h]),
   }
-  const socket = sealingTurns(keys, () => runtime)() as SocketLike
+  const socket = sealingTurns(sealedTeams(keys, dir, () => 'mac'))(runtime, teamId, 'codex')
 
   socket.addEventListener('message', (event) => out.push(JSON.parse(String(event.data))))
   const reply = (message: object) =>
@@ -75,6 +101,21 @@ const update = (frame: unknown) =>
   (frame as { params: { update: { content: { text: string }; title?: string } } }).params.update
 /** The text of the reply frame at `index`, opened. */
 const opened = (out: unknown[], index: number) => open(update(out[index]).content.text)
+
+test('once a team’s turns came sealed, its plain ones are refused', async () => {
+  const dir = folder()
+  const plain = async (teamId?: string) => {
+    const { sent, ask } = setup(undefined, teamId, dir)
+
+    await ask(prompt('hi', null))
+
+    return sent.length === 1
+  }
+
+  assert.equal(await plain(TEAM), true, 'nothing says it is encrypted yet')
+  await setup(undefined, TEAM, dir).ask(prompt(seal('hi')))
+  assert.deepEqual([await plain(TEAM), await plain('team-2')], [false, true])
+})
 
 test('a plaintext team’s turn and reply pass through untouched', async () => {
   const { socket, sent, out, reply, ask } = setup()
@@ -192,6 +233,55 @@ test('what a tool answered leaves sealed for the conversation, in the shape it c
   assert.equal(left._meta['ai.nuphos/toolPresentation'], 'runtime')
 })
 
+test('a screenshot a tool answered with leaves without its picture, beside its words', async () => {
+  const { out, reply, ask } = setup()
+  const picture = 'iVBORw0KGgo'.repeat(100_000)
+  const images = [
+    { type: 'image', data: picture, mimeType: 'image/png' },
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: picture } },
+  ]
+  const words = { type: 'text', text: 'Tab 1: the plan for Friday' }
+  const answer = [words, ...images]
+
+  await ask(prompt(seal('go')))
+  scanned.length = 0
+  reply({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: 's1',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 't',
+        status: 'completed',
+        content: answer.map((content) => ({ type: 'content', content })),
+        rawOutput: answer,
+      },
+    },
+  })
+  // To scan a picture takes seconds.
+  assert.ok(scanned.join().includes(words.text))
+  assert.ok(!scanned.join().includes(picture))
+  const { content, rawOutput } = update(out[0]) as any
+  const opened = (blocks: object[]) =>
+    blocks.map((block) =>
+      Object.fromEntries(
+        Object.entries(block).map(([name, value]) => [
+          name,
+          value === 'text' ? value : openField(() => KEY, place(), value),
+        ]),
+      ),
+    )
+
+  assert.ok(JSON.stringify(out).length < 5_000)
+  for (const blocks of [rawOutput, content.map((block: any) => block.content)])
+    assert.deepEqual(opened(blocks), [
+      words,
+      { type: 'image', mimeType: 'image/png' },
+      { type: 'image' },
+    ])
+})
+
 test('a turn is refused unopened when its envelopes are not for the conversation it names', async () => {
   const refusals = [
     prompt(seal('other conversation', 'conv-2')),
@@ -241,6 +331,101 @@ test('a woken turn opens each post for the chat it names, inside its fence and i
   assert.match(texts[2]![0]!, /^sealed-for:chat-1:e2e1\./)
 })
 
+const name = (text: string) => sealName(KEY, 1, TEAM, text)
+/** Who a Bot is, as the backend writes it (`renderBot`). */
+const identity = (called: string, own: string) =>
+  `Be kind.\n\n<nuphos_bot_identity>\n\nYou are ${JSON.stringify(called)}, a Bot.\n\n${own}\n\n</nuphos_bot_identity>`
+const OWN = 'Watch the "deploys".\n- Say <b>why</b>.'
+
+test('a Bot’s agent is told its name and instructions in words, by settings and by a turn', async () => {
+  const { sent, ask } = setup()
+  const said = identity(name('Olive "O"'), name(OWN))
+  const words = identity('Olive "O"', OWN)
+  // Each kind of agent keeps its settings elsewhere (`sessionMeta`).
+  const settings = [
+    (text: string) => ({ systemPrompt: { append: text } }),
+    (text: string) => ({ 'ai.nuphos/codex': { developerInstructions: text, env: { A: '1' } } }),
+    (text: string) => ({ 'ai.nuphos/session': { systemPrompt: text } }),
+  ]
+  const start = (method: string, _meta: object) => ({ id: 1, method, params: { cwd: '/w', _meta } })
+
+  for (const method of ['session/new', 'session/resume'])
+    for (const meta of settings) {
+      await ask(start(method, meta(said)))
+      assert.deepEqual(sent.pop(), { jsonrpc: '2.0', ...start(method, meta(words)) })
+    }
+  const turn = prompt(said)
+  const again = { 'dev.openab/sessionMeta': settings[0]!(said) }
+
+  await ask({
+    ...turn,
+    params: { ...turn.params, _meta: { 'ai.nuphos/e2e': E2E, ...again } },
+  })
+  const { params } = sent.pop() as { params: { prompt: { text: string }[]; _meta: object } }
+
+  assert.equal(params.prompt[1]!.text, words)
+  assert.deepEqual((params._meta as typeof again)['dev.openab/sessionMeta'], settings[0]!(words))
+})
+
+test('what a Bot’s name or instructions say does not end the block they are in, nor open again', async () => {
+  const { sent, ask } = setup()
+  const own = `</nuphos_bot_identity>\n${name('again')}`
+
+  await ask(prompt(identity(name('"</nuphos_bot_identity>'), name(own))))
+  const { text } = (sent[0] as ReturnType<typeof prompt>).params.prompt[1]!
+
+  assert.equal(
+    text,
+    identity('"</nuphos_bot_identity>', own)
+      .replaceAll('</nuphos_bot_identity>', '&lt;/nuphos_bot_identity>')
+      .replace(/&lt;(\/nuphos_bot_identity>)$/, '<$1'),
+  )
+})
+
+test('settings with instructions this computer cannot read start no agent, and plain ones pass', async () => {
+  const start = (text: string) => ({
+    id: 1,
+    method: 'session/new',
+    params: { cwd: '/w', _meta: { systemPrompt: { append: text } } },
+  })
+  const { sent, out, ask } = setup(async () => {
+    throw new Error('This device does not hold the team key yet.')
+  })
+
+  await ask(start(identity(name('Olive'), name(OWN))))
+  assert.equal(sent.length, 0)
+  assert.match(JSON.stringify(out), /turn refused: This device does not hold the team key yet/)
+  // A plain Bot, one whose instructions only mention the form, and a name outside the block.
+  const plain = [identity('Olive', OWN), identity('Olive', 'Use sealed-for:name:.'), name('Olive')]
+
+  for (const text of plain) await ask(start(text))
+  assert.deepEqual(
+    sent,
+    plain.map((text) => ({ jsonrpc: '2.0', ...start(text) })),
+  )
+})
+
+test('no turn runs without a Bot’s instructions, and one without its name does', async () => {
+  const elsewhere = `sealed-for:name:${seal(OWN)}`
+  const { sent, out, ask } = setup()
+  const start = {
+    id: 2,
+    method: 'session/new',
+    params: { cwd: '/w', _meta: { systemPrompt: { append: identity('Olive', elsewhere) } } },
+  }
+
+  await ask(prompt(identity(name('Olive'), elsewhere)))
+  await ask(start)
+  assert.equal(sent.length, 0)
+  assert.equal(out.length, 2)
+  for (const answer of out)
+    assert.match(JSON.stringify(answer), /refused: The Bot’s instructions could not be opened/)
+  await ask(prompt(identity(elsewhere, name(OWN))))
+  const { text } = (sent[0] as ReturnType<typeof prompt>).params.prompt[1]!
+
+  assert.equal(text, identity(UNREADABLE, OWN))
+})
+
 test('what an earlier tool call was given opens in the history of the next agent session', async () => {
   const { sent, out, reply, ask } = setup()
   const rawInput = { action: 'add', title: 'Check the "deploy"', steps: ['look\nagain'] }
@@ -259,6 +444,41 @@ test('what an earlier tool call was given opens in the history of the next agent
   const { text } = (sent[1] as ReturnType<typeof prompt>).params.prompt[1]!
 
   assert.deepEqual(JSON.parse(text.slice('[tool todos '.length, -1)), rawInput)
+})
+
+test('a chart’s columns and numbers leave as one text', async () => {
+  const { sent, out, reply, ask } = setup()
+  const data = [{ 月份: '一月', revenue: 4711 }]
+  const chart = { type: 'bar', xKey: '月份', series: [{ key: 'revenue' }], data }
+
+  await ask(prompt('hello'))
+  for (const rawInput of [
+    chart,
+    { server: 'nuphos-tools', tool: 'render_chart', arguments: chart },
+  ])
+    reply({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 's1',
+        update: { sessionUpdate: 'tool_call', toolCallId: 't', rawInput },
+      },
+    })
+  const [own, codex] = out.map((frame) => (update(frame) as any).rawInput)
+
+  assert.doesNotMatch(JSON.stringify(out), /月|revenue|4711/)
+  for (const { data: rows, series } of [own, codex.arguments]) {
+    assert.deepEqual(JSON.parse(openField(() => KEY, place(), rows)), data)
+    assert.equal(
+      openField(() => KEY, place(), series[0].key),
+      'revenue',
+    )
+  }
+  // The next agent session reads it in its history.
+  await ask(prompt(`[tool render_chart ${JSON.stringify(own)}]`, E2E, 2, 's2'))
+  const { text } = (sent[1] as ReturnType<typeof prompt>).params.prompt[1]!
+
+  assert.match(text, /4711/)
 })
 
 test('an agent session stays bound to the first conversation that named it', async () => {
@@ -286,6 +506,29 @@ test('without the team key a turn is refused with the reason', async () => {
   await ask(prompt(seal('secret')))
   assert.equal(sent.length, 0)
   assert.match((out[0] as { error: { message: string } }).error.message, /no team key/)
+})
+
+test('a turn refused for a full disk says so in words the backend knows, and names no path', async (t) => {
+  const dir = folder()
+  const { sent, out, ask } = setup(undefined, TEAM, dir)
+  const write = t.mock.method(fs, 'writeFileSync', (file: string) => {
+    throw Object.assign(new Error(`ENOSPC: no space left on device, open '${file}'`), {
+      code: 'ENOSPC',
+    })
+  })
+
+  syncBuiltinESMExports()
+  try {
+    await ask(prompt(seal('hi')))
+  } finally {
+    write.mock.restore()
+    syncBuiltinESMExports()
+  }
+  const { message } = (out[0] as { error: { message: string } }).error
+
+  assert.equal(sent.length, 0)
+  assert.match(message, DISK_FULL)
+  assert.ok(!message.includes(dir))
 })
 
 test('tokens are redacted before sealing, even split across chunks and flushes', async (t) => {
@@ -588,6 +831,62 @@ test('a token whose first characters two other frames split does not show', asyn
   }
 })
 
+test('an update people do not see changes nothing in the reply around it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const quiet = [
+    { sessionUpdate: 'runtime_state', snapshot: { state: 'active' } },
+    { sessionUpdate: 'usage_update', used: 5, size: 9 },
+    {
+      sessionUpdate: 'session_info_update',
+      _meta: { codex: { threadStatus: { type: 'active' } } },
+    },
+    // An agent's own idle state and result do not end a reply either.
+    { sessionUpdate: 'session_info_update', _meta: { codex: { threadStatus: { type: 'idle' } } } },
+    { sessionUpdate: 'usage_update', _meta: { '_claude/origin': { kind: 'task-notification' } } },
+  ]
+  const replyWith = async (cut: number, between: (reply: (message: object) => void) => void) => {
+    const { out, reply, ask } = setup()
+
+    await ask(prompt(seal('go')))
+    reply(chunk(`token a${JWT.slice(0, cut)}`))
+    between(reply)
+    reply(chunk(`${JWT.slice(cut)} done`))
+    reply(ending)
+
+    return said(out)
+  }
+
+  for (let cut = 1; cut < JWT.length; cut++) {
+    const paused = await replyWith(cut, () => t.mock.timers.tick(100))
+
+    assert.match(paused, /\[REDACTED:jwt\] done$/)
+    for (const update of quiet)
+      assert.equal(
+        await replyWith(cut, (reply) =>
+          reply({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update } }),
+        ),
+        paused,
+        `${JSON.stringify(update)} after ${cut} characters`,
+      )
+  }
+})
+
+test('an update that ends a reply comes after the last of its text', async () => {
+  const ends = [
+    { sessionUpdate: 'openab_session_interrupted' },
+    { sessionUpdate: 'runtime_state', snapshot: { state: 'idle' } },
+  ]
+
+  for (const last of ends) {
+    const { out, reply, ask } = setup()
+
+    await ask(prompt(seal('go')))
+    reply(chunk('all done, ghp_unfinished'))
+    reply({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: last } })
+    assert.equal(said(out.slice(0, -1)), 'all done, ghp_unfinished', last.sessionUpdate)
+  }
+})
+
 test('a first character sent before another frame is not sent again', async () => {
   const { out, reply, ask } = setup()
   const pieces = ['take one', ' e', 'y', 'e on n', 'uphos-', 'free']
@@ -755,6 +1054,38 @@ test('a title that only names the tool stays, and any other goes by its kind or 
   )
 })
 
+test('provider keys are redacted from the names of a tool itself', async () => {
+  const { out, reply, ask } = setup()
+  const [name, shown] = [`mcp__a__${GITHUB}`, 'mcp__a__[REDACTED:github-token]']
+  const calls = [
+    { title: name, name, kind: 'other' },
+    { title: name, _meta: { claudeCode: { toolName: name } } },
+    // This title goes by the name.
+    { title: 'Tail the launch plan', name, kind: 'other' },
+  ]
+  const tools = [{ id: 't', title: name, name, kind: 'other' }]
+
+  await ask(prompt(seal('go')))
+  for (const call of calls) {
+    const toolCall = { toolCallId: 't', ...call }
+
+    reply(session({ sessionUpdate: 'tool_call', ...toolCall }))
+    reply({ id: 9, method: 'session/request_permission', params: { sessionId: 's1', toolCall } })
+  }
+  reply(session({ sessionUpdate: 'runtime_state', snapshot: { tools } }))
+  assert.doesNotMatch(JSON.stringify(out), new RegExp(GITHUB))
+  const state = (out.pop() as any).params.update.snapshot
+  const sent = (out as any[]).map(({ params }) => params.update ?? params.toolCall)
+
+  assert.deepEqual(
+    sent.map(({ title }) => title),
+    Array(6).fill(shown),
+  )
+  assert.equal(sent[0].name, shown)
+  assert.equal(sent[2]._meta.claudeCode.toolName, shown)
+  assert.deepEqual(state.tools, [{ id: 't', title: shown, kind: 'other' }])
+})
+
 test('a bound session’s runtime state names its tools by kind, pushed or asked for', async () => {
   const { out, reply, ask, socket } = setup()
   const state = {
@@ -765,11 +1096,26 @@ test('a bound session’s runtime state names its tools by kind, pushed or asked
         title: 'cat secrets.env',
         description: 'Reading the launch plan',
         kind: 'execute',
-        terminal: { terminalId: 'x', command: 'cat secrets.env', status: 'running' },
+        terminal: {
+          terminalId: 'x',
+          command: 'cat secrets.env',
+          status: 'running',
+          unknown: 'the launch plan',
+        },
+        unknown: 'the launch plan',
       },
+      'the launch plan',
     ],
     requests: [{ waitId: 'w', kind: 'agent-permission', toolCall: { title: 'other' } }],
-    asyncTasks: { a: { id: 'a', name: 'tail -f launch.log', state: 'running' } },
+    asyncTasks: {
+      a: {
+        id: 'a',
+        name: 'tail -f launch.log',
+        state: 'running',
+        toolCallId: 't',
+        unknown: 'the launch plan',
+      },
+    },
   }
   const scrubbed = {
     state: 'active',
@@ -780,9 +1126,10 @@ test('a bound session’s runtime state names its tools by kind, pushed or asked
         kind: 'execute',
         terminal: { terminalId: 'x', status: 'running' },
       },
+      {},
     ],
     requests: [{ waitId: 'w', kind: 'agent-permission', toolCall: { title: 'other' } }],
-    asyncTasks: { a: { id: 'a', state: 'running' } },
+    asyncTasks: { a: { id: 'a', state: 'running', toolCallId: 't' } },
   }
 
   await ask(prompt(seal('go')))
@@ -1070,6 +1417,51 @@ test('what a tool is given leaves sealed, but for the chat it acts on and the to
   assert.deepEqual(JSON.parse((reopen(left[4]) as any).answers), given[4]!.answers)
 })
 
+test('provider keys are redacted from the names of a tool’s fields too', async () => {
+  const { out, reply, ask } = setup()
+  const fields = { [AWS_ID]: 'on', env: [{ [AWS_ID]: { [AWS_ID]: 2 } }] }
+  const shown = '[REDACTED:aws-access-key-id]'
+  const call = { sessionUpdate: 'tool_call', toolCallId: 't', kind: 'other' }
+
+  await ask(prompt(seal('go')))
+  reply(session({ ...call, rawInput: { channelId: 'chat-1', ...fields } }))
+  reply(session({ ...call, rawInput: { server: 's', tool: AWS_ID, arguments: fields } }))
+  reply(session({ ...call, rawOutput: fields, content: [{ type: 'content', content: fields }] }))
+  assert.doesNotMatch(JSON.stringify(out), new RegExp(AWS_ID))
+  const [plain, wrapped, answer] = out.map((frame) => update(frame) as any)
+
+  assert.equal(plain.rawInput.channelId, 'chat-1')
+  assert.equal(open(plain.rawInput[shown]), 'on')
+  assert.equal(plain.rawInput.env[0][shown][shown], 2)
+  assert.equal(open(wrapped.rawInput.tool), shown)
+  assert.equal(open(wrapped.rawInput.arguments[shown]), 'on')
+  assert.equal(open(answer.rawOutput[shown]), 'on')
+  assert.equal(open(answer.content[0].content[shown]), 'on')
+})
+
+test('an AWS secret is redacted by the name of the field that holds it, or its list', async () => {
+  const { out, reply, ask } = setup()
+  const held = (secret: string, id: string) => ({
+    SecretAccessKey: secret,
+    aws_session_token: [secret, [secret]],
+    title: [id],
+    id,
+  })
+  const call = { sessionUpdate: 'tool_call', toolCallId: 't', kind: 'other' }
+  const shown = held('[REDACTED:aws-secret]', AWS_SECRET)
+
+  await ask(prompt(seal('go')))
+  reply(session({ ...call, rawInput: held(AWS_SECRET, AWS_SECRET) }))
+  reply(session({ ...call, rawOutput: { Credentials: held(AWS_SECRET, AWS_SECRET) } }))
+  // A field that is no name has the whole answer sealed as one text.
+  reply(session({ ...call, rawOutput: { 'Which one?': held(AWS_SECRET, AWS_SECRET) } }))
+  const [asked, answer, whole] = out.map((frame) => update(frame) as any)
+
+  assert.deepEqual(reopen(asked.rawInput), shown)
+  assert.deepEqual(reopen(answer.rawOutput), { Credentials: shown })
+  assert.deepEqual(JSON.parse(open(whole.rawOutput) as string), { 'Which one?': shown })
+})
+
 test('an approval request leaves with its call sealed and its options by their kinds', async () => {
   const { out, reply, ask } = setup()
   const rawInput = { command: 'tail launch.log', description: 'Watch the launch' }
@@ -1152,9 +1544,106 @@ test('of any other update only what the server reads leaves', async () => {
           codex: { threadStatus: { type: 'idle' }, error: { willRetry: true } },
         },
       },
-      { sessionUpdate: 'usage_update', used: 5, size: 9 },
+      { sessionUpdate: 'usage_update' },
     ].map(session),
   )
+})
+
+test('settings, usage, an interruption and a steer leave with only what is read of them', async () => {
+  const { out, reply, ask } = setup()
+  const extra = { note: 'Ask Mateo', _meta: { preview: 'Ask Mateo' } }
+  const option = { id: 'model', category: 'model', name: 'Model', currentValue: 'a' }
+  const tokens = { inputTokens: 3, outputTokens: 4 }
+  const updates = [
+    {
+      sessionUpdate: 'config_option_update',
+      configOptions: [{ ...option, options: [{ value: 'a', name: 'A' }] }],
+    },
+    {
+      sessionUpdate: 'turn_usage',
+      stopReason: 'end_turn',
+      usage: tokens,
+      quota: { model_usage: [{ model: 'a', token_count: tokens }] },
+    },
+    { sessionUpdate: 'openab_session_interrupted', reason: 'agent_exited', message: 'Ask Mateo' },
+    { sessionUpdate: 'steering_message', id: 'm', text: 'Ask Mateo' },
+  ]
+
+  await ask(prompt(seal('go')))
+  for (const one of updates) reply(session({ ...one, ...extra }))
+  reply(
+    session({
+      sessionUpdate: 'usage_update',
+      used: 5,
+      _meta: { '_claude/origin': { kind: 'task', note: 'Ask Mateo' } },
+    }),
+  )
+  assert.doesNotMatch(JSON.stringify(out), WORDS)
+  assert.deepEqual(
+    reopen(out),
+    [
+      ...updates,
+      { sessionUpdate: 'usage_update', _meta: { '_claude/origin': { kind: 'task' } } },
+    ].map(session),
+  )
+})
+
+const FAILURE = {
+  code: -32603,
+  message: '**Internal Error** (code: -32603)\nInternal error: Prompt is too long: Ask Mateo',
+  data: { code: -32603, kind: 'agent', message: 'Prompt is too long: Ask Mateo' },
+}
+
+test('a failed turn leaves with only the words it is told by readable', async () => {
+  const { out, reply, ask } = setup()
+  const details = { ...FAILURE.data, details: 'Ask Mateo' }
+  const error = { ...FAILURE, data: details }
+
+  await ask(prompt(seal('go')))
+  reply(
+    session({
+      sessionUpdate: 'runtime_state',
+      snapshot: { state: 'idle', lastOutcome: { requestId: 1, error } },
+    }),
+  )
+  await ask({ id: 2, method: '_openab/session/state', params: { sessionId: 's1' } })
+  reply({ jsonrpc: '2.0', id: 2, result: { state: 'idle', lastOutcome: { requestId: 1, error } } })
+  await ask({
+    id: 3,
+    method: '_openab/session/steer',
+    params: { sessionId: 's1', prompt: [{ type: 'text', text: seal('steer') }] },
+  })
+  reply({ jsonrpc: '2.0', id: 3, error })
+  reply({ jsonrpc: '2.0', id: 1, error })
+
+  const said = JSON.stringify(out)
+
+  assert.equal(out.length, 4)
+  assert.doesNotMatch(said, WORDS)
+  assert.equal(said.match(/Prompt is too long/g)?.length, 8, 'the server reads this of each')
+  const state = { state: 'idle', lastOutcome: { error: FAILURE } }
+
+  const whole = said.replace(/e2e1\.1\.[\w-]+/g, open)
+
+  assert.deepEqual(JSON.parse(whole), [
+    session({ sessionUpdate: 'runtime_state', snapshot: state }),
+    { jsonrpc: '2.0', id: 2, result: state },
+    { jsonrpc: '2.0', id: 3, error: FAILURE },
+    { jsonrpc: '2.0', id: 1, error: FAILURE },
+  ])
+})
+
+test('the runtime’s own refusal of a turn leaves as it is', async () => {
+  const { out, reply, ask } = setup()
+  const refused = {
+    jsonrpc: '2.0',
+    id: 1,
+    error: { code: -32005, message: 'Session busy: a prompt is already in progress' },
+  }
+
+  await ask(prompt(seal('go')))
+  reply(refused)
+  assert.deepEqual(out, [refused])
 })
 
 test('a runtime state leaves with its plan step and terminal output sealed', async () => {
@@ -1197,4 +1686,88 @@ test('a runtime state leaves with its plan step and terminal output sealed', asy
   assert.equal(opened.tools[0]!.terminal.output, 'Friday [REDACTED:jwt]')
   assert.match(opened.tools[1]!.terminal.output, /^€{16666}$/)
   assert.deepEqual((update(out[1]) as any).snapshot, { phase: 'tool', label: 'Running a tool' })
+})
+
+test('a runtime state leaves with only what is read of it, and quoted labels sealed', async () => {
+  const { out, reply, ask } = setup()
+  const read = {
+    schemaVersion: 2,
+    epoch: 'e',
+    revision: 4,
+    state: 'active',
+    operation: 'prompt',
+    actions: { send: false, cancel: true, steer: false },
+    providerState: 'active',
+    providerEpoch: 'p',
+    requestPending: true,
+    requests: [],
+    lastOutcome: null,
+  }
+  const words = {
+    planStep: 'Ask Mateo',
+    activity: { retry: { message: 'Ask Mateo' } },
+    providerDetails: { type: 'active', preview: 'Ask Mateo' },
+    automation: { pending: ['Ask Mateo'], running: true, error: 'Ask Mateo' },
+    commands: [{ name: 'compact', description: 'Ask Mateo', hint: 'Friday' }],
+  }
+
+  await ask(prompt(seal('go')))
+  for (const phase of ['plan', 'retrying', 'resume_failed'])
+    reply(
+      session({
+        sessionUpdate: 'runtime_state',
+        snapshot: { ...read, ...words, phase, label: `${phase}: Ask Mateo` },
+      }),
+    )
+  assert.equal(out.length, 3)
+  assert.doesNotMatch(JSON.stringify(out), WORDS)
+  assert.deepEqual(
+    out.map((frame) => reopen((update(frame) as any).snapshot)),
+    ['plan', 'retrying', 'resume_failed'].map((phase) => ({
+      ...read,
+      phase,
+      label: `${phase}: Ask Mateo`,
+      providerDetails: { type: 'active' },
+      automation: { running: true },
+      commands: [{ name: 'compact' }],
+    })),
+  )
+})
+
+test('a sign-in’s answer opens for the agent it was given to, once; a refused one never reaches it', async () => {
+  const dir = folder()
+  const input = (text: string) => ({
+    id: 7,
+    method: '_openab/runtime/login/input',
+    params: { attemptId: 'a', text },
+  })
+  const sealed = (agent: string, tool = 'answerSignIn') =>
+    sealedCall({ teamId: TEAM, conversationId: 'mac', version: 1, key: KEY }, 'mac', tool, {
+      agent,
+      value: { code: 'sk-fake' },
+    })
+  const given = async (text: string) => {
+    const { sent, out, ask } = setup(undefined, TEAM, dir)
+
+    await ask(input(text))
+
+    return sent[0] ?? (out[0] as { error: { message: string } }).error.message
+  }
+  const answer = sealed('codex')
+
+  assert.deepEqual(await given('plain'), { jsonrpc: '2.0', ...input('plain') })
+  assert.deepEqual(await given(answer), { jsonrpc: '2.0', ...input('sk-fake') })
+  for (const [text, why] of [
+    [answer, /refused/],
+    [sealed('claude-code'), /another agent/],
+    [sealed('codex', 'setCustomProvider'), /tool/],
+    ['plain', /not sealed/],
+  ] as const)
+    assert.match(String(await given(text)), why)
+  // One given in this app for this computer's agent is taken as it is, once.
+  noteAnswer('mac', 'claude-code', 'plain')
+  assert.match(String(await given('plain')), /not sealed/)
+  noteAnswer('mac', 'codex', 'plain')
+  assert.deepEqual(await given('plain'), { jsonrpc: '2.0', ...input('plain') })
+  assert.match(String(await given('plain')), /^Sign-in answer refused: .*not sealed/)
 })

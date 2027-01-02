@@ -5,7 +5,11 @@ import { Hono } from 'hono'
 import { ObjectId } from 'mongodb'
 
 import { agentConversations } from '@/lib/agent/db/shared'
-import { artifactBoardId, updateArtifactBoard } from '@/lib/agent/board-artifact-source'
+import {
+  artifactBoardId,
+  editableArtifactBoard,
+  updateArtifactBoard,
+} from '@/lib/agent/board-artifact-source'
 import { mintPreviewMcpToken } from '@/lib/claude-code-preview/mcp-token'
 import { closeDb, connectDb, db } from '@/lib/db'
 import { errorHandler } from '@/lib/errors'
@@ -222,6 +226,26 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('team Boards on MongoDB', () => {
     expect((await request('PATCH', item, { version: 2, data: {} })).status).toBe(409)
   })
 
+  test('the list counts each Board runners without reading their scripts', async () => {
+    const board = await create()
+    const runner = { id: new ObjectId().toHexString(), code: 'x', cadence: null, authoredBy: 'a' }
+    const listed = async () => {
+      const body = await (await request('GET', path)).json()
+
+      return (body as { boards: { id: string; runnerCount: number }[] }).boards.find(
+        (entry) => entry.id === board.id,
+      )
+    }
+
+    expect((await listed())?.runnerCount).toBe(0)
+    await boards().updateOne(
+      { _id: new ObjectId(board.id) },
+      { $set: { runners: [{ ...runner, createdAt: new Date(), updatedAt: new Date() }] } },
+    )
+    expect((await listed())?.runnerCount).toBe(1)
+    expect(await listed()).not.toHaveProperty('runners')
+  })
+
   test('saving the same artifact again updates its Board instead of adding a copy', async () => {
     const source = { sessionId: BOT, artifactId: 'tracker' }
     const save = (html: string, actor = EDITOR) =>
@@ -283,14 +307,25 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('team Boards on MongoDB', () => {
         board({ sessionId: BOT, artifactId: `other-${String(i)}` }),
       ),
     ])
+    const member = EDITOR.toHexString()
+    const editor = { userId: member, role: 'EDITOR' as const }
     const examined = {
       findMissing: await boardsExamined(() => artifactBoardId(teamId, missing)),
       findSaved: await boardsExamined(() => artifactBoardId(teamId, source)),
-      updateMissing: await boardsExamined(() => updateArtifactBoard(teamId, missing, 'v2')),
-      updateSaved: await boardsExamined(() => updateArtifactBoard(teamId, source, 'v2')),
+      findReadable: await boardsExamined(() => artifactBoardId(teamId, source, member)),
+      editMissing: await boardsExamined(() => editableArtifactBoard(teamId, missing, editor)),
+      editSaved: await boardsExamined(() => editableArtifactBoard(teamId, source, editor)),
     }
 
-    expect(examined).toEqual({ findMissing: 0, findSaved: 1, updateMissing: 0, updateSaved: 1 })
+    expect(examined).toEqual({
+      findMissing: 0,
+      findSaved: 1,
+      findReadable: 1,
+      editMissing: 0,
+      editSaved: 1,
+    })
+    // The page is then put on the Board by its id.
+    await updateArtifactBoard(teamId, saved._id, 'v2')
     expect((await boards().findOne({ _id: saved._id }))?.html).toBe('v2')
   })
 

@@ -75,6 +75,7 @@ export const RUNTIME_SOURCES = [
   'omp-login.mjs',
   'reply-images.mjs',
   'reply-image-stream.mjs',
+  'mcp-aliases.mjs',
   'mcp-bridge-config.mjs',
   'mcp-http-bridge.mjs',
   'runtime-guard.sh',
@@ -106,6 +107,8 @@ export const RUNTIME_SOURCES = [
     'ultrafast.mjs',
     'turn-usage.mjs',
     'stderr-tail.mjs',
+    'project-folder.mjs',
+    'app-server.mjs',
   ].map((file) => `codex-acp/${file}`),
 ]
 

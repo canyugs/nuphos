@@ -40,6 +40,22 @@ test('OpenCode’s own words for a reset connection are the same sentence', () =
   expect(classifyPreviewInterruption(error, false).message).toBe(PROVIDER_UNREACHABLE_MESSAGE)
 })
 
+test('a refused connection is the same sentence, in Claude Code’s current words and older ones', () => {
+  // claude-agent-acp 0.74.0 with nothing listening at ANTHROPIC_BASE_URL.
+  const said =
+    'Internal error: API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)'
+  const current = new OpenAbRpcError(
+    `**Internal Error** (code: -32603)\n${said}\n> {"errorKind":"server_error"}`,
+    -32603,
+    { code: -32603, message: said },
+  )
+
+  for (const error of [current, unreachable('ECONNREFUSED')]) {
+    expect(formatAgentStreamError(error)).toBe(PROVIDER_UNREACHABLE_MESSAGE)
+    expect(classifyPreviewInterruption(error, false).message).toBe(PROVIDER_UNREACHABLE_MESSAGE)
+  }
+})
+
 test('Codex timing out on ChatGPT is the network, not an agent that did not answer', () => {
   const error = new OpenAbRpcError(
     '**Internal Error** (code: -32603)\nInternal error\n> workspace routing discovery timed out',
@@ -51,4 +67,16 @@ test('Codex timing out on ChatGPT is the network, not an agent that did not answ
     reason: 'error',
     message: PROVIDER_UNREACHABLE_MESSAGE,
   })
+})
+
+test('DeepSeek Harness failing to reach its API is the same sentence', () => {
+  // dsh 0.2.2-rc.1 wraps a failed request in this text, and dsh-acp prefixes `turn failed: `.
+  const said = 'Internal error: turn failed: DeepSeek Messages transport failed'
+  const error = new OpenAbRpcError(`**Internal Error** (code: -32603)\n${said}`, -32603, {
+    code: -32603,
+    message: said,
+  })
+
+  expect(formatAgentStreamError(error)).toBe(PROVIDER_UNREACHABLE_MESSAGE)
+  expect(classifyPreviewInterruption(error, false).message).toBe(PROVIDER_UNREACHABLE_MESSAGE)
 })

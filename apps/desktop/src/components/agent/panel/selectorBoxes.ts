@@ -1,6 +1,11 @@
 import { t } from '../../../i18n/index.ts'
 import { listedAgents } from '../../../lib/agentName.ts'
-import { quotaSignedOut } from '../../../lib/runtimeQuota.ts'
+import {
+  pickerQuotaRow,
+  quotaLeftPercent,
+  quotaSignedOut,
+  quotaWindowTone,
+} from '../../../lib/runtimeQuota.ts'
 import { agentDisplayName } from '../../../views/settings/agentPresentation.ts'
 import { diskWarning } from '../../../views/settings/boxMetricsPresentation.ts'
 import { computerOwner, ownerName } from '../../../views/settings/computerOwner.ts'
@@ -20,14 +25,15 @@ export type SelectorBox = {
 
 /**
  * Listed runtimes, grouped by device id (never display name); a computer that is offline is one
- * row and goes last. `signInChoices` folds each computer's signed-out ones away.
+ * row and goes last. `signInChoices` folds away those whose provider refused the sign-in.
  */
 export function selectorBoxes(
   agents: RuntimeInstance[],
   devices: AgentDevice[] = [],
+  selectedId?: string,
 ): SelectorBox[] {
   const groups = new Map<string, SelectorBox>()
-  const listed = listedAgents(agents)
+  const listed = listedAgents(agents, selectedId)
 
   for (const agent of listed) {
     const deviceId = agent.local?.deviceId
@@ -62,8 +68,8 @@ export function selectorBoxes(
 }
 
 /**
- * A computer's menu offers the agents that can run now; the signed-out ones are sign-in choices
- * behind one entry. The selected agent stays listed, so its check stays visible.
+ * A computer's menu offers the agents that can run now; those whose provider refused the sign-in
+ * are sign-in choices behind one entry. The selected agent stays listed, so its check stays visible.
  */
 export function signInChoices(
   agents: readonly RuntimeInstance[],
@@ -78,6 +84,33 @@ export function signInChoices(
     listed: agents.filter((agent) => !signedOut(agent)),
     signIn: agents.filter(signedOut),
   }
+}
+
+/**
+ * A computer's runnable agents by the usage left in the window each row shows, most first; the
+ * used-up ones end the list in their own group. A row's place says only that, so picking another
+ * agent moves none. Agents that report no usage keep their order after the ranked ones.
+ */
+export function quotaChoices(
+  agents: readonly RuntimeInstance[],
+  quotas?: ReadonlyMap<string, RuntimeQuota>,
+) {
+  const window = (agent: RuntimeInstance) => pickerQuotaRow(quotas?.get(agent.id))?.window
+  const usedUp = (agent: RuntimeInstance) => {
+    const shown = window(agent)
+
+    return shown !== undefined && quotaWindowTone(shown) === 'exhausted'
+  }
+  // No usage goes below every share left (0–100).
+  const rank = (agent: RuntimeInstance) => {
+    const shown = window(agent)
+
+    return shown ? quotaLeftPercent(shown) : -1
+  }
+  // Array.prototype.sort is stable, so equal ranks keep the connection order.
+  const ranked = agents.filter((agent) => !usedUp(agent)).sort((a, b) => rank(b) - rank(a))
+
+  return { listed: ranked, outOfQuota: agents.filter(usedUp) }
 }
 
 export type SelectorMetrics = NonNullable<ReturnType<typeof selectorMetrics>>

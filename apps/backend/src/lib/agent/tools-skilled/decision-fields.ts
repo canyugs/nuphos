@@ -1,5 +1,8 @@
 import { z } from 'zod'
 
+import { wordsOf } from '@/lib/agent/title-schema'
+import { isSealedTitle } from '@/lib/identity/encryption'
+
 // The fields of request_user_decision and its follow-ups.
 
 /**
@@ -30,7 +33,7 @@ const question = z
   .trim()
   .min(1)
   .refine(
-    (text) => questionWidth(text) <= QUESTION_MAX_WIDTH,
+    (text) => isSealedTitle(text) || questionWidth(text) <= QUESTION_MAX_WIDTH,
     `Keep the question short (at most ${String(QUESTION_MAX_WIDTH)} wide, where a CJK character counts as 2: about 64 Latin or 32 CJK characters) and put the details in \`body\`.`,
   )
 
@@ -38,18 +41,13 @@ export const questionField = question.describe(
   `One short question in the user's language, shown as the card's title; at most ${String(QUESTION_MAX_WIDTH)} wide, where a CJK character counts as 2 (about 64 Latin or 32 CJK characters). Details go in \`body\`.`,
 )
 
-export const bodyField = z
-  .string()
-  .trim()
-  .min(1)
-  .max(8_000)
-  .describe(
-    'Markdown the user decides from: the relevant findings, what each choice does, and its risk. Break lines with real line breaks, never the two characters backslash and n.',
-  )
-const options = z.array(z.string().trim().min(1).max(300)).min(2).max(5)
+export const bodyField = wordsOf(8_000).describe(
+  'Markdown the user decides from, at most 8,000 characters: the relevant findings, what each choice does, and its risk. Break lines with real line breaks, never the two characters backslash and n.',
+)
+const options = z.array(wordsOf(300)).min(2).max(5)
 
 export const optionsField = options.describe(
-  'Two to five concrete choices when the decision has a finite menu.',
+  'Two to five concrete choices when the decision has a finite menu, each at most 300 characters.',
 )
 export const multiSelectField = z
   .boolean()

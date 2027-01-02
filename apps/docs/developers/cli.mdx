@@ -268,6 +268,14 @@ or the `launchctl bootout` command that `nuphos agent` printed on macOS. See
 [Runtimes and computers](/runtimes/overview) for adding runtimes and sharing the
 computer.
 
+To add a [Custom ACP](/agent/custom-acp#add-one-from-another-device) program to
+this computer from your other devices, allow it here first, as the user that runs
+`nuphos agent`:
+
+```bash
+nuphos agent --allow-custom-acp on   # off to turn it off again
+```
+
 ## Commands
 
 **Tasks**
@@ -298,14 +306,16 @@ computer.
 | --- | --- |
 | `nuphos vault enroll` | Add this machine to your [Vault](/security/vault). The first one joins at once, later ones wait for approval. `--name` sets the name the list shows |
 | `nuphos vault devices` | List the phones and computers in your Vault with their fingerprints. `*` marks this one |
+| `nuphos vault fingerprint` | On a remote computer added to Vault: print the fingerprint to compare when you approve it. `--user` names whose Vault it is in, by default the computer's owner |
 | `nuphos vault approve <id>` | Let a waiting phone or computer read your Vault, after you check its fingerprint |
 | `nuphos vault remove-device <id>` | Remove a phone or computer. Items are not encrypted again, so change any secret it could read |
 | `nuphos vault set <name>` | Save an item. The value is read from stdin. A new item can be read only on this machine. A new value for an existing item keeps who can read it |
 | `nuphos vault get <name>` | Print an item's value. `--computer` reads it with the computer's own sign-in, on a computer added to Vault from the desktop app |
 | `nuphos vault list` / `rm <name>` | List item names, or delete an item |
 | `nuphos vault team status` | In an end-to-end encrypted team: whether this machine holds the team key, whether the key is backed up, and who holds it |
-| `nuphos vault team join` | Ask for the team key on this machine, which must be in your Vault. It prints the fingerprint an administrator checks |
-| `nuphos vault team approve <id>` | As an administrator, give a waiting phone or computer the team key, after you check its fingerprint |
+| `nuphos vault team join` | Ask for the team key on this machine, which must be in your Vault. It prints the code an administrator types to approve it |
+| `nuphos vault team approve <id> [code]` | As an administrator, give a waiting phone or computer the team key, with the code it shows. Without the code, it asks for it |
+| `nuphos vault team code --team <id>` | On a remote computer in your Vault: show the code an administrator types to approve it. `--user` names whose Vault it is in, by default the computer's owner |
 
 In an end-to-end encrypted team, a computer that runs `nuphos agent` without the desktop app can serve the team's turns. Add the computer to your Vault from the desktop app, then have an administrator approve it for the team key. Until then, it refuses the team's turns.
 

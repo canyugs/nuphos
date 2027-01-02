@@ -12,12 +12,12 @@ import {
   symlinkSync,
 } from 'node:fs'
 import { createServer } from 'node:http'
-import { hostname, tmpdir } from 'node:os'
+import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { artifacts, home, until } from './processes.ts'
+import { artifacts, home, scratch, until } from './processes.ts'
 import { openRuntime } from './runtime-list.ts'
-import { escapeRuntimeSettings, newTask, openComputers, pickInRow, send } from './ui.ts'
+import { addAccount, escapeRuntimeSettings, newTask, openComputers, pickInRow, send } from './ui.ts'
 
 import type { Scenario } from './ui.ts'
 import type { Server } from 'node:http'
@@ -36,7 +36,14 @@ async function stub(name: string, asked: string[]): Promise<{ url: string; serve
       body += chunk.toString()
     })
     req.on('end', () => {
-      if (!req.url?.endsWith('/chat/completions')) return res.writeHead(404).end()
+      // Only the base URL plus the endpoint, so a base URL with an extra path segment fails.
+      if (req.url !== '/v1/chat/completions') {
+        const error = { message: `The specified action is invalid: ${req.url ?? ''}` }
+
+        return res
+          .writeHead(404, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ error }))
+      }
       const json = (body ? JSON.parse(body) : {}) as { model?: string; stream?: boolean }
       const content = `Hello from ${name}.`
       const base = { id: 'chatcmpl-e2e', created: 0, model: json.model }
@@ -69,7 +76,7 @@ function installOpenCode(): () => void {
   const link = join(home, '.local', 'bin', 'opencode')
 
   if (existsSync(link)) return () => {}
-  const dir = mkdtempSync(join(tmpdir(), 'nuphos-e2e-opencode-'))
+  const dir = mkdtempSync(join(scratch, 'opencode-'))
 
   execFileSync('npm', ['install', '--no-audit', '--no-fund', `opencode-ai@${OPENCODE}`], {
     cwd: dir,
@@ -92,8 +99,7 @@ async function shot(page: Page, name: string) {
 /** Adds an OpenCode named `label` on this computer, its provider chosen in the same dialog. */
 async function addOpenCode(page: Page, label: string, baseUrl: string, model: string) {
   await openComputers(page)
-  await page.getByRole('button', { name: `New runtime on ${hostname()}` }).click()
-  await page.getByRole('menuitem', { name: 'OpenCode', exact: true }).click()
+  await addAccount(page, hostname(), 'OpenCode')
   await page.getByLabel('Runtime name').fill(label)
   await page.getByRole('combobox', { name: 'Provider' }).click()
   if (model === 'model-a') await shot(page, '1-provider-select')
@@ -169,13 +175,14 @@ export const opencodeProviderScenarios: Scenario[] = [
         await openComputers(page)
         const computer = (
           (await page
-            .getByRole('button', { name: `New runtime on ${hostname()}` })
+            .getByRole('button', { name: `Add account on ${hostname()}` })
             .getAttribute('aria-label')) ?? ''
-        ).replace('New runtime on ', '')
+        ).replace('Add account on ', '')
 
         await page.keyboard.press('Escape')
         await addOpenCode(page, 'Acme gateway A', a.url, 'model-a')
-        await addOpenCode(page, 'Acme gateway B', b.url, 'model-b')
+        // Entered as an endpoint URL, which OpenCode would add its own endpoint to.
+        await addOpenCode(page, 'Acme gateway B', `${b.url}/responses`, 'model-b')
         const { instances = [], instanceProviders = {} } = await page.evaluate(() =>
           window.api.localRuntimeGetState(),
         )
@@ -211,7 +218,10 @@ export const opencodeProviderScenarios: Scenario[] = [
           .map((file) => readFileSync(join(instanceDir(second), file), 'utf8'))
           .join('')
 
-        if (!config.includes(b.url) || !config.includes('{env:NUPHOS_OPENCODE_PROVIDER_KEY}'))
+        if (
+          !config.includes(`"baseURL": "${b.url}"`) ||
+          !config.includes('{env:NUPHOS_OPENCODE_PROVIDER_KEY}')
+        )
           throw new Error(`B's opencode.json: ${config}`)
 
         await remove(first)

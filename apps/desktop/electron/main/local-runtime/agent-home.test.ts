@@ -346,13 +346,6 @@ const OWNER_LOGINS = {
   grok: ['.grok/auth.json'],
   dsh: ['.dsh/.credentials.yaml'],
   hermes: ['.hermes/auth.json'],
-  minimax: [
-    '.minimax/auth/prod/en/mcode-public/auth-state.json',
-    '.minimax/auth/prod/en/mcode-public/auth.json',
-    '.minimax/auth/prod/cn/mcode-public/auth-state.json',
-    '.minimax/auth/prod/cn/mcode-public/auth.json',
-    '.minimax/preferences/mcode-region.json',
-  ],
 } as const
 
 function ownerLogins(t: { after: (fn: () => void) => void }, files: readonly string[]) {
@@ -390,6 +383,120 @@ for (const [provider, files] of Object.entries(OWNER_LOGINS)) {
     }
   })
 }
+
+test('the computer’s own MiniMax Code takes no terminal login, and drops one linked before', (t) => {
+  const file = '.minimax/auth/prod/cn/mcode-public/auth.json'
+  const f = ownerLogins(t, [file])
+  const dir = path.join(f.dir, 'own')
+  const home = prepareAgentHome('minimax', dir, f.dir, f.env)
+
+  assert.ok(home)
+  assert.equal(existsSync(path.join(home, file)), false)
+
+  mkdirSync(path.dirname(path.join(home, file)), { recursive: true })
+  symlinkSync(path.join(f.owner, file), path.join(home, file))
+  prepareAgentHome('minimax', dir, f.dir, f.env)
+  assert.equal(lstatSync(path.join(home, file), { throwIfNoEntry: false }), undefined)
+  assert.equal(readFileSync(path.join(f.owner, file), 'utf8'), '{"token":"terminal"}')
+
+  // A sign-in made from Nuphos stays.
+  writeFileSync(path.join(home, file), '{"token":"nuphos"}')
+  prepareAgentHome('minimax', dir, f.dir, f.env)
+  assert.equal(readFileSync(path.join(home, file), 'utf8'), '{"token":"nuphos"}')
+})
+
+test('the computer’s own Hermes takes the terminal’s provider with its login, and is signed in only with one', async (t) => {
+  const f = ownerLogins(t, ['.hermes/auth.json'])
+  const dir = path.join(f.dir, 'own')
+  const home = path.join(dir, 'hermes-home')
+  const config = () => readFileSync(path.join(home, '.hermes', 'config.yaml'), 'utf8')
+
+  // A terminal login with no provider chosen: Hermes would fail its first turn.
+  prepareAgentHome('hermes', dir, f.dir, f.env)
+  assert.equal(await homeLogin('hermes', home), false)
+
+  writeFileSync(
+    path.join(f.owner, '.hermes', 'config.yaml'),
+    'model:\r\n  provider: openai-codex\r\n  default: gpt-5.5\r\nterminal:\r\n  backend: local\r\n',
+  )
+  writeFileSync(path.join(home, '.hermes', 'config.yaml'), 'model:\n  default: old\nmemory: {}\n')
+  prepareAgentHome('hermes', dir, f.dir, f.env)
+  assert.equal(config(), 'model:\n  provider: openai-codex\n  default: gpt-5.5\nmemory: {}\n')
+  assert.equal(await homeLogin('hermes', home), true)
+
+  // A provider this home already has is its own, past an empty line or a comment too.
+  const kept = 'model:\n  default: claude\n\n# chosen here\n  provider: anthropic\n'
+
+  writeFileSync(path.join(home, '.hermes', 'config.yaml'), kept)
+  prepareAgentHome('hermes', dir, f.dir, f.env)
+  assert.equal(config(), kept)
+  assert.equal(await homeLogin('hermes', home), true)
+
+  // The installer's example config, after Hermes saved a provider into it.
+  writeFileSync(
+    path.join(f.owner, '.hermes', 'config.yaml'),
+    'model:\n  # Default model\n  default: "gpt-5.5"\n\n  # Inference provider selection:\n  provider: "openai-codex"\n',
+  )
+  rmSync(path.join(home, '.hermes', 'config.yaml'))
+  prepareAgentHome('hermes', dir, f.dir, f.env)
+  assert.equal(config(), 'model:\n  default: gpt-5.5\n  provider: openai-codex\n')
+  assert.equal(await homeLogin('hermes', home), true)
+
+  // Neither an empty value nor another section's `provider` names one.
+  for (const text of ['model:\n  provider: null\n', 'model:\n  extra:\n    provider: zai\n']) {
+    writeFileSync(path.join(home, '.hermes', 'config.yaml'), text)
+    assert.equal(await homeLogin('hermes', home), false)
+  }
+
+  // A terminal provider written inline is taken too.
+  writeFileSync(path.join(f.owner, '.hermes', 'config.yaml'), 'model: {provider: zai}\n')
+  rmSync(path.join(home, '.hermes', 'config.yaml'))
+  prepareAgentHome('hermes', dir, f.dir, f.env)
+  assert.equal(config(), 'model:\n  provider: zai\n')
+  assert.equal(await homeLogin('hermes', home), true)
+})
+
+test('the computer’s own Hermes takes a terminal `model` section only when it is whole by itself', async (t) => {
+  const f = ownerLogins(t, ['.hermes/auth.json'])
+  const dir = path.join(f.dir, 'own')
+  const home = path.join(dir, 'hermes-home')
+  const file = path.join(home, '.hermes', 'config.yaml')
+  const config = () => (existsSync(file) ? readFileSync(file, 'utf8') : '')
+  const terminal = (settings: string) => {
+    writeFileSync(
+      path.join(f.owner, '.hermes', 'config.yaml'),
+      `model:\n  provider: custom\n${settings}`,
+    )
+    rmSync(file, { force: true })
+    prepareAgentHome('hermes', dir, f.dir, f.env)
+  }
+
+  // A section that needs more than it holds is not copied: this home signs in itself.
+  for (const settings of [
+    '  api_key: made-up\n',
+    '  api: made-up\n',
+    '  key_env: MADE_UP\n',
+    '  api_key_env: MADE_UP\n',
+    '  auth_mode: made-up\n',
+    '  default:\n    model: local\n    api_key: made-up\n',
+    '  base_url: https://someone:made-up@models.example/v1\n',
+    '  api_base: https://models.example/v1?key=made-up\n',
+    '  base_url: https://models.example/v1#made-up\n',
+  ]) {
+    terminal(settings)
+    assert.doesNotMatch(config(), /made.up|provider/i, settings)
+    assert.equal(await homeLogin('hermes', home), false)
+  }
+
+  // Either name of the model and of the endpoint is kept.
+  for (const settings of [
+    '  default: local\n  base_url: https://models.example/v1\n  api_mode: chat_completions\n',
+    '  name: local\n  api_base: http://localhost:8000/v1\n  context_length: 32000\n',
+  ]) {
+    terminal(settings)
+    assert.equal(config(), `model:\n  provider: custom\n${settings}`)
+  }
+})
 
 const DSH_PROFILE = '.dsh/profiles/acp/cordis.patch.yml'
 const DSH_TERMINAL_LOGINS = {

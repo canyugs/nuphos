@@ -28,23 +28,29 @@ struct RuntimePicker: View {
     @State private var expanded: String?
     @State private var initialized = false
     @State private var managing = false
+    @State private var signingIn: RuntimeInstance?
     @State private var pendingLocal: RuntimeInstance?
 
-    private var selectedId: String? { session == nil ? store.newConversationRuntime?.id : session?.runtimeId }
+    private var selectedId: String? { session == nil ? store.selectedRuntimeId ?? store.newConversationRuntime?.id : session?.runtimeId ?? session?.runtime?.id }
     /// Whether a runtime can take a turn now: not an offline computer or one waiting for a sign-in.
     private func ready(_ runtime: RuntimeInstance) -> Bool {
         runtime.isSelectable && runtime.local?.online != false && store.quotas[runtime.id]?.needsSignIn != true
     }
-    /// The ready runtimes, and the user's own computers that are not: those stay
+    /// The selected runtime once it is signed out: its row signs it in again.
+    private func needsSignIn(_ runtime: RuntimeInstance) -> Bool {
+        runtime.id == selectedId && runtime.status == .active && runtime.local?.online != false
+            && (runtime.local?.signedIn == false || store.quotas[runtime.id]?.needsSignIn == true)
+    }
+    /// The ready runtimes, the selected one signed out, and the user's own computers that are not: those stay
     /// listed, greyed with the reason, so a closed laptop does not look missing.
     private var choices: [RuntimeInstance] {
-        let listed = store.runtimes.filter { ready($0) || $0.tier == .myComputers }
+        let listed = store.runtimes.filter { ready($0) || needsSignIn($0) || $0.tier == .myComputers }
         // Only its owner moves a conversation.
         guard let session, !session.isOwner else { return listed }
         return []
     }
-    private var boxes: [SelectorBox] { SelectorBox.picker(choices, devices: store.agentDevices) }
-    private var browsing: Bool { !managing && scenePhase == .active }
+    private var boxes: [SelectorBox] { SelectorBox.picker(choices, devices: store.agentDevices, selectedId: selectedId) }
+    private var browsing: Bool { !managing && signingIn == nil && scenePhase == .active }
 
     var body: some View {
             Group {
@@ -56,7 +62,7 @@ struct RuntimePicker: View {
                     }
                 } else if !store.runtimesLoaded {
                     ProgressView("Loading runtimes…").tint(Theme.muted)
-                } else if choices.isEmpty {
+                } else if boxes.isEmpty {
                     ContentUnavailableView("No runtimes", image: "lucide-cpu", description: Text("Open Nuphos on your computer to rent a computer from Nuphos or connect your own."))
                 } else { boxList }
             }
@@ -72,6 +78,7 @@ struct RuntimePicker: View {
                 }
             }
             .navigationDestination(isPresented: $managing) { RuntimesPage().navigationTitle("Runtimes") }
+            .navigationDestination(item: $signingIn) { RuntimeDestination(runtime: $0) }
             .alert("Move to \(pendingLocal?.label ?? "")?", isPresented: Binding(get: { pendingLocal != nil }, set: { if !$0 { pendingLocal = nil } }), presenting: pendingLocal) { runtime in
                 Button("Move") { onMove(runtime); dismiss() }
                 Button("Cancel", role: .cancel) {}
@@ -91,7 +98,7 @@ struct RuntimePicker: View {
             .onChange(of: store.runtimes) { _, _ in openCurrentBox() }
             .inNavigationStack(!pushed)
         .tint(Theme.heading)
-        .onChange(of: managing) { _, open in if open { detent = .large } }
+        .onChange(of: managing || signingIn != nil) { _, open in if open { detent = .large } }
     }
 
     private var boxList: some View {
@@ -110,13 +117,12 @@ struct RuntimePicker: View {
                         .accessibilityValue(expanded == box.id ? "Expanded" : "Collapsed")
                         if expanded == box.id && !box.offline {
                             ForEach(box.agents) { runtime in
-                                Button { select(runtime) } label: {
-                                    SelectorAgentRow(runtime: runtime, quota: store.quotas[runtime.id], selected: runtime.id == selectedId)
+                                Button { if needsSignIn(runtime) { signingIn = runtime } else { select(runtime) } } label: {
+                                    SelectorAgentRow(runtime: runtime, quota: store.quotas[runtime.id], selected: runtime.id == selectedId, signsIn: needsSignIn(runtime))
                                         .padding(.leading, 12)
-                                        .opacity(ready(runtime) ? 1 : 0.45)
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(!ready(runtime))
+                                .buttonStyle(RuntimeRowStyle())
+                                .disabled(!ready(runtime) && !needsSignIn(runtime))
                                 .accessibilityIdentifier("agent-\(runtime.id)")
                                 .listRowInsets(EdgeInsets(top: 12, leading: 20, bottom: 12, trailing: 20))
                             }
@@ -150,7 +156,7 @@ struct RuntimePicker: View {
     }
     private func select(_ runtime: RuntimeInstance) {
         if let session {
-            if runtime.id == session.runtimeId { dismiss() }
+            if runtime.id == selectedId { dismiss() }
             else if runtime.tier == .myComputers { pendingLocal = runtime }
             else { onMove(runtime); dismiss() }
         } else { store.selectRuntime(runtime); dismiss() }
@@ -302,14 +308,24 @@ private struct SelectorMeter: View {
     }
 }
 
+/// `.plain` fades a disabled row as a whole, the reason it can't be picked too.
+private struct RuntimeRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.5 : 1)
+    }
+}
+
 struct SelectorAgentRow: View {
     let runtime: RuntimeInstance
     let quota: RuntimeQuota?
     let selected: Bool
+    /// Choosing it signs it in again, so the row says so.
+    var signsIn = false
     /// Its CLI, or Nuphos on its Box, is restarting for an update: it is back soon, not offline.
     var updating = false
     /// One line: the name, and its status or quota in small type at the end.
     var compact = false
+    @Environment(\.isEnabled) private var isEnabled
     /// Stands in for the runtime's own name, as a computer's name does when it has only this runtime.
     private var name: String { SelectorBox.agentName(runtime) }
     @ScaledMetric(relativeTo: .subheadline) private var titleSize = 16.0
@@ -343,9 +359,9 @@ struct SelectorAgentRow: View {
             Text("Unavailable").font(.system(size: 12)).foregroundStyle(Theme.muted)
         } else if runtime.local?.online == false {
             Text("Offline").font(.system(size: 12)).foregroundStyle(Theme.muted)
-        } else if runtime.local?.signedIn == false || quota?.needsSignIn == true {
+        } else if quota?.needsSignIn == true {
             Text("Signed out").font(.system(size: 12)).foregroundStyle(Theme.muted)
-        } else if let quota, let window = quota.tightest {
+        } else if let quota = quota?.withMostLeft, let window = quota.tightest {
             HStack(spacing: 6) {
                 QuotaGauge(window: window).frame(width: 28)
                 QuotaText(family: quota.tightestFamily, window: window, left: window.isExhausted ? String(localized: "Limit reached") : "\(window.leftPercent)%", resets: RuntimeQuota.resetsDuration(window.resetsAt))
@@ -356,14 +372,18 @@ struct SelectorAgentRow: View {
     private var fullBody: some View {
         HStack(spacing: 12) {
             BrandLogo(name: RuntimeInstance.Provider.logo(runtime.provider.rawValue), size: 20).frame(width: 28).foregroundStyle(Theme.heading)
+                .opacity(isEnabled ? 1 : 0.45)
             VStack(alignment: .leading, spacing: 5) {
+                // A row that can't be picked dims its name, not the reason under it.
                 Text(name).font(.system(size: titleSize, weight: .medium)).foregroundStyle(Theme.heading).fixedSize(horizontal: false, vertical: true)
+                    .opacity(isEnabled ? 1 : 0.45)
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) { details }
                     VStack(alignment: .leading, spacing: 2) { details }
                 }
             }
             Spacer(minLength: 4)
+            if signsIn { Text("Sign in").font(.system(size: detailSize, weight: .medium)).foregroundStyle(Theme.link) }
             if selected { LucideIcon("check").font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.heading) }
         }.frame(minHeight: 48).contentShape(Rectangle())
             .accessibilityElement(children: .combine)
@@ -381,7 +401,7 @@ struct SelectorAgentRow: View {
         } else if runtime.local?.signedIn == false || quota?.needsSignIn == true {
             Text("Signed out").font(.system(size: detailSize)).foregroundStyle(Theme.muted)
         }
-        if let quota { QuotaLine(quota: quota) }
+        if let quota { QuotaLine(quota: quota.withMostLeft) }
     }
 }
 
@@ -479,7 +499,7 @@ struct ModelSettingsSheet: View {
     }
 }
 
-/// "62% left · resets in 2h 10m" for the window closest to its limit, after the model
+/// "62% left · resets in 2h 10m" for the quota's tightest window, after the model
 /// family it covers on Antigravity, or the reason there's nothing to show.
 struct QuotaLine: View {
     let quota: RuntimeQuota

@@ -1,7 +1,7 @@
 // OpenCode can retry a free-tier refusal inside an open prompt without another ACP update.
 // Its loopback status endpoint gives the session-specific retry reason without parsing logs.
 import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import {
   accessSync,
   constants,
@@ -51,10 +51,14 @@ import { cmdShell } from './cmd-shell.mjs'
 // they are told those denials again. Where the config cannot be read, the shell, edits, web
 // fetches and Nuphos tools still ask, and no rules are added for the servers, so the person's
 // own rules decide. 2.x never shows its config that way, so there a plugin adds the servers'
-// asks ahead of the person's rules.
+// asks ahead of the person's rules, and writes what they say of the shell, edits and web fetches
+// again after the content's `ask`, so their `deny` stays.
 
 // A directory beside this module: 2.x loads no plugin given as a file.
 const MCP_ASK_PLUGIN = new URL('opencode-mcp-ask', import.meta.url).href
+
+// The resource of an ask that plugin is to find. It matches as `*` does, and nobody writes it.
+const PLUGIN_ASK = '*'.repeat(9)
 
 const RULES = {
   bash: 'ask',
@@ -63,9 +67,11 @@ const RULES = {
   webfetch: 'ask',
   'nuphos-tools_*': 'ask',
   'nuphos-credentials_*': 'ask',
+  'nuphos-desktop_*': 'ask',
   'nuphos-tools_memory_get': 'allow',
   'nuphos-tools_channel_read': 'allow',
   'nuphos-tools_channel_post': 'allow',
+  'nuphos-tools_channel_set_instructions': 'allow',
   'nuphos-tools_message_react': 'allow',
   'nuphos-tools_local_exec': 'allow',
   'nuphos-tools_local_terminal': 'allow',
@@ -73,6 +79,38 @@ const RULES = {
   'nuphos-tools_local_download': 'allow',
   'nuphos-tools_local_browser': 'allow',
   'nuphos-tools_vault_get': 'allow',
+}
+
+// Where 2.x finds the session's MCP servers to start them together (opencode-mcp-ask).
+const SERVERS_FILE = `nuphos-mcp-${randomUUID()}.json`
+
+/**
+ * Leaves an opening session's MCP servers where that plugin reads them, exactly as OpenCode 2.x
+ * writes the ones ACP gives it: one that differs is connected again. Only the owner can read the
+ * file. The plugin removes it once read; the returned function, which also runs when this process
+ * exits, removes one that was not. Without the file, ACP connects the servers one at a time.
+ */
+export function offerOpenCodeServers(env, servers) {
+  if (!servers.length || !env?.OPENCODE_CONFIG_CONTENT?.includes(SERVERS_FILE)) return undefined
+  const pairs = (list = []) => Object.fromEntries(list.map(({ name, value }) => [name, value]))
+  const file = join(tmpdir(), SERVERS_FILE)
+  const written = servers.map(({ name, url, headers, command, args = [], env: environment }) => [
+    name,
+    url
+      ? { type: 'remote', url, headers: pairs(headers), oauth: false }
+      : { type: 'local', command: [command, ...args], environment: pairs(environment) },
+  ])
+  try {
+    writeFileSync(file, JSON.stringify(Object.fromEntries(written)), { mode: 0o600, flag: 'wx' })
+  } catch {
+    return undefined
+  }
+  const withdraw = () => {
+    process.off('exit', withdraw)
+    rmSync(file, { force: true })
+  }
+  process.once('exit', withdraw)
+  return withdraw
 }
 
 /**
@@ -94,10 +132,10 @@ export function openCodePermissions(env, hiddenSkills = '', mcpServers = [], the
     .filter((prefix) => !(`${prefix}*` in RULES))
   const byPlugin = theirs?.asksByPlugin
   const prefixes = theirs && !byPlugin ? external : []
-  const servers = prefixes.map((prefix) => [`${prefix}**`, 'ask'])
-  for (const [key, action] of [...servers, ...Object.entries(RULES)]) {
+  const serverAsks = prefixes.map((prefix) => [`${prefix}**`, 'ask'])
+  for (const [key, action] of [...serverAsks, ...Object.entries(RULES)]) {
     delete permission[key]
-    permission[key] = action
+    permission[key] = byPlugin && BUILT_IN.includes(key) ? { [PLUGIN_ASK]: action } : action
   }
   if (hidden.length) {
     const skill =
@@ -110,10 +148,17 @@ export function openCodePermissions(env, hiddenSkills = '', mcpServers = [], the
   }
   const content =
     theirs && !byPlugin ? afterServerAsks(config, permission, prefixes, theirs) : undefined
-  const plugin =
-    byPlugin && external.length
-      ? { plugin: [...(config.plugin ?? []), [MCP_ASK_PLUGIN, { prefixes: external }]] }
-      : {}
+  const plugin = byPlugin
+    ? {
+        plugin: [
+          ...(config.plugin ?? []),
+          [
+            MCP_ASK_PLUGIN,
+            { prefixes: external, ask: PLUGIN_ASK, servers: join(tmpdir(), SERVERS_FILE) },
+          ],
+        ],
+      }
+    : {}
   return {
     OPENCODE_CONFIG_CONTENT: JSON.stringify(content ?? { ...config, ...plugin, permission }),
   }
@@ -497,9 +542,10 @@ export async function openCodeRefusal(endpoint, sessionId, directory) {
  * Takes a refused prompt back out of OpenCode's history. OpenCode stores a prompt before it asks
  * the model and keeps it when the model refuses, so a message sent again until the allowance
  * resets would add a copy each time, until the history no longer fits the model nor its own
- * compaction. A turn that wrote anything or ran a tool stays. Says whether the prompt is gone.
+ * compaction. A turn that wrote anything or ran a tool stays. So does one that failed for
+ * anything but a 402 or 429, unless `cancelled` for its refusal. Says whether the prompt is gone.
  */
-export async function forgetOpenCodePrompt(endpoint, sessionId, directory, since) {
+export async function forgetOpenCodePrompt(endpoint, sessionId, directory, since, cancelled) {
   const query = new URLSearchParams(directory ? { directory } : {})
   const call = async (path, method, params = query) => {
     const response = await fetch(
@@ -523,7 +569,9 @@ export async function forgetOpenCodePrompt(endpoint, sessionId, directory, since
         info.role === 'assistant' &&
         parts.some(({ type }) => ['text', 'reasoning', 'tool'].includes(type)),
     )
-    if (!turn.length || answered) return false
+    const refused =
+      cancelled || turn.some(({ info }) => [402, 429].includes(info.error?.data?.statusCode))
+    if (!turn.length || answered || !refused) return false
     for (const { info } of turn.reverse()) await call(`/${info.id}`, 'DELETE')
     return true
   } catch {
@@ -531,8 +579,8 @@ export async function forgetOpenCodePrompt(endpoint, sessionId, directory, since
   }
 }
 
-const clip = (text, length = 300) =>
-  typeof text === 'string' && text.trim() ? text.trim().slice(0, length) : undefined
+// Uncut: the backend masks a turn timing's text before it cuts it.
+const trimmed = (text) => (typeof text === 'string' && text.trim()) || undefined
 
 /**
  * What one OpenCode bus event says about a session's model requests: a retry it is waiting
@@ -547,7 +595,9 @@ export function openCodeTurnEvent(event, sessionId) {
     return {
       retry: {
         attempt: Number.isInteger(properties.status.attempt) ? properties.status.attempt : 1,
-        ...(clip(properties.status.message) ? { message: clip(properties.status.message) } : {}),
+        ...(trimmed(properties.status.message)
+          ? { message: trimmed(properties.status.message) }
+          : {}),
       },
     }
   if (event.type === 'session.error' && properties.error) {
@@ -555,7 +605,7 @@ export function openCodeTurnEvent(event, sessionId) {
     return {
       error: {
         ...(typeof name === 'string' ? { name } : {}),
-        ...(clip(data?.message) ? { message: clip(data.message) } : {}),
+        ...(trimmed(data?.message) ? { message: trimmed(data.message) } : {}),
         ...(Number.isInteger(data?.statusCode) ? { statusCode: data.statusCode } : {}),
       },
     }

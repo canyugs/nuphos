@@ -533,6 +533,8 @@ pub struct AcpConnection {
     pub last_active: Instant,
     pub activity: Arc<SessionActivity>,
     pub session_reset: bool,
+    /// The client asked to send the history itself: refuse the first prompt after a reset.
+    pub refuse_reset_prompt: bool,
     _reader_handle: JoinHandle<()>,
     _stderr_handle: Option<JoinHandle<()>>,
     /// The pool must not route to this connection again, even if the reader has not
@@ -1000,6 +1002,7 @@ impl AcpConnection {
             last_active: Instant::now(),
             activity,
             session_reset: false,
+            refuse_reset_prompt: false,
             _reader_handle: reader_handle,
             _stderr_handle: stderr_handle,
             retired: false,
@@ -1103,8 +1106,10 @@ impl AcpConnection {
 
         // Restoring a session does everything opening one does (auth, skills, MCP servers, the
         // model list) plus reading its transcript, so it gets at least the same budget.
+        // `initialize` waits on the agent's cold start, which a loaded disk stretches well
+        // past an ordinary request.
         let timeout_secs = match method {
-            "session/new" | "session/load" | "session/resume" => 120,
+            "initialize" | "session/new" | "session/load" | "session/resume" => 120,
             _ => 30,
         };
         let resp = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx)

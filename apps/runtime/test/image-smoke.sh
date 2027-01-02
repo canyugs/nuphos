@@ -18,7 +18,9 @@ case "$OPENAB_AGENT_COMMAND" in
   'node /opt/acp-shim.mjs antigravity') agy acp --help ;;
   'node /opt/acp-shim.mjs opencode') opencode --version ;;
   # A home of its own: the check writes logs, and the runtime's home holds only the login.
-  'node /opt/acp-shim.mjs hermes') HERMES_HOME="$(mktemp -d)" hermes acp --check ;;
+  # The Anthropic provider's SDK too, which Hermes cannot install on demand here.
+  'node /opt/acp-shim.mjs hermes') HERMES_HOME="$(mktemp -d)" hermes acp --check
+    /opt/hermes/.venv/bin/python -I -c 'import anthropic' ;;
   'node /opt/acp-shim.mjs dsh') dsh --version ;;
   *) fail "unexpected agent command $OPENAB_AGENT_COMMAND" ;;
 esac
@@ -28,7 +30,7 @@ esac
 [ ! -e /home/node/.npm ] || fail 'npm cache left in /home/node'
 
 step 'built-in tools'
-for tool in git gh jq rg curl python3 kubectl zeabur bwrap socat tini flock; do
+for tool in git gh jq rg curl python3 kubectl bwrap socat tini flock; do
   command -v "$tool" >/dev/null || fail "$tool missing"
 done
 python3 -m venv /tmp/venv-check && rm -rf /tmp/venv-check

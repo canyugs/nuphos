@@ -146,6 +146,10 @@
     <string name="shell_voice_transcribe_send">Transcrire et envoyer</string>
     <string name="shell_voice_subscription">La saisie vocale est incluse dans l’abonnement Nuphos.</string>
     <string name="shell_voice_not_on_server">La saisie vocale n’est pas disponible sur ce serveur.</string>
+    <string name="shell_voice_transcription_quota_exhausted">Le quota de transcription vocale du serveur est épuisé. Votre enregistrement n’a pas été transcrit. Veuillez saisir votre texte au clavier. Vous n’avez pas besoin de passer à une offre personnelle supérieure.</string>
+    <string name="shell_voice_transcription_busy">La saisie vocale est occupée. Patientez un instant, puis réessayez.</string>
+    <string name="shell_voice_transcription_timeout">Le délai de transcription vocale a expiré. Veuillez réessayer.</string>
+    <string name="shell_voice_transcription_unavailable">La transcription vocale est temporairement indisponible. Veuillez réessayer plus tard.</string>
     <string name="shell_voice_prompt_save_failed">Impossible d’enregistrer le prompt.</string>
     <string name="shell_voice_prompt">Prompt de transcription</string>
     <string name="shell_voice_reset_prompt">Réinitialiser le prompt</string>
@@ -161,6 +165,10 @@
     <string name="shell_desktop_type_on">Saisir sur le bureau</string>
     <string name="shell_inbox_snoozed">Reportées</string>
     <string name="shell_inbox_unsnooze">Réactiver</string>
+    <string name="shell_inbox_mentions">Vous avez été mentionné</string>
+    <string name="shell_inbox_mention_someone">Quelqu’un</string>
+    <string name="shell_inbox_mention_in">dans %1$s</string>
+    <string name="shell_inbox_mentions_more">Afficher %1$d de plus</string>
     <string name="desktop_fit_window">Ajuster à la fenêtre au premier plan</string>
     <string name="desktop_show_whole">Afficher tout le bureau</string>
     <string name="shell_use_passkey">Utiliser une clé d’accès</string>
@@ -172,6 +180,8 @@
     <string name="shell_two_factor_recovery_body">Saisissez l’un des codes de récupération enregistrés lors de l’activation de l’authentification à deux facteurs.</string>
     <string name="shell_step_up_title">Confirmez votre identité</string>
     <string name="shell_step_up_body">Saisissez un code de votre application d’authentification pour continuer.</string>
+    <string name="shell_step_up_email_body">Cette action nécessite une connexion récente. Saisissez le code à 6 chiffres envoyé à %1$s.</string>
+    <string name="shell_step_up_no_new_code">Aucun nouveau code n’a été envoyé. Saisissez le dernier si vous venez de le recevoir, ou réessayez plus tard.</string>
     <string name="shell_step_up_continue">Continuer</string>
     <string name="inbox_select_question">Sélectionnez une question à laquelle répondre</string>
 </resources>

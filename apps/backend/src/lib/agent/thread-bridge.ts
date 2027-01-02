@@ -24,8 +24,6 @@ import { prepareThread } from './thread-delegation'
 import type { AgentConversation } from './db'
 import type { ThreadModelPick } from './thread-runtime'
 
-export { delegationThreadId } from './thread-delegation'
-
 export type ThreadActor = { userId: string; teamId: string; sessionId: string; locale: string }
 export type ThreadTurn = ThreadActor & {
   targetSessionId: string
@@ -33,7 +31,7 @@ export type ThreadTurn = ThreadActor & {
   prompt: string
 }
 
-export async function authorizeThreadActor(actor: ThreadActor): Promise<AgentConversation> {
+export async function authorizeThreadActor(actor: Omit<ThreadActor, 'locale'>) {
   const source = await getConversationBySessionId(actor.sessionId)
 
   if (
@@ -264,7 +262,8 @@ export async function setAgentThreadParent(
   parentThreadId: string | null,
 ) {
   await authorizeThreadActor(actor)
-  const result = await setConversationParent(threadId, actor.userId, actor.teamId, parentThreadId)
+  const { userId, teamId } = actor
+  const result = await setConversationParent(threadId, userId, teamId, parentThreadId, actor)
 
   if (result === 'not_found') throw new Error('Thread must be a conversation you own in this team.')
   if (result === 'invalid_parent') {

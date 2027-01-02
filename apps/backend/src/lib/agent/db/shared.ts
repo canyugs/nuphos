@@ -158,6 +158,10 @@ export type AgentConversation = ConversationTaskState & {
   // conversation, on which runtime endpoint. Durable so any backend replica
   // reattaches to the same inner session instead of forking a new one.
   claudeCodePreview?: ConversationPreviewAttachment
+  /** Why the turn that forgot the last session failed; cleared when a session opens. */
+  forgottenFailure?: string
+  /** When every text from before the team's encryption had a checked sealed copy (#7151). */
+  olderSealedAt?: Date
   /** Model settings picked before a session exists; the runtime applies them
    *  when it creates one. Cleared by a move, since choices are per agent. */
   initialSessionConfig?: RuntimeDefaults

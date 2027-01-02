@@ -8,11 +8,10 @@ import { chain } from '../chain.ts'
 import { computersEntryScenarios } from '../computers-entry-scenarios.ts'
 import { customProviderScenarios } from '../custom-provider-scenarios.ts'
 import { customRuntimeScenarios } from '../custom-runtime-scenarios.ts'
-import { dashboardScenarios } from '../dashboard-scenarios.ts'
-import { dashboardUiScenarios } from '../dashboard-ui-scenarios.ts'
 import { deleteTeamStepUpScenario } from '../delete-team-step-up-scenario.ts'
 import { emailDomainScenarios } from '../email-domain-scenarios.ts'
 import { filePreviewScenarios } from '../file-preview-scenarios.ts'
+import { forgottenSessionScenarios } from '../forgotten-session-scenarios.ts'
 import { grokFreeUsageScenarios } from '../grok-free-usage-scenarios.ts'
 import { moveMidTurnScenarios } from '../move-mid-turn-scenarios.ts'
 import { opencodeProviderScenarios } from '../opencode-provider-scenarios.ts'
@@ -24,6 +23,7 @@ import { proxyScenarios } from '../proxy-scenarios.ts'
 import { runEndTraceScenario } from '../run-end-trace-scenario.ts'
 import { runtimeScenarios } from '../runtime-scenarios.ts'
 import { runtimeSettingsScenarios } from '../runtime-settings-scenarios.ts'
+import { serverProviderScenarios } from '../server-provider-scenarios.ts'
 import { signInScenarios } from '../sign-in-scenarios.ts'
 import { slowPsScenarios } from '../slow-ps-scenarios.ts'
 import { spendLimitScenarios } from '../spend-limit-scenarios.ts'
@@ -56,17 +56,14 @@ chain('1b', [
   ...customRuntimeScenarios,
   ...opencodeProviderScenarios,
   ...agentProviderScenarios,
+  ...serverProviderScenarios,
   ...runtimeSettingsScenarios,
   ...botTurnScenarios,
   ...providerUnreachableScenarios,
   ...filePreviewScenarios,
   // It needs the Bot the access scenarios create.
   ...computersEntryScenarios,
-  // It removes a member from the team.
-  ...dashboardScenarios,
-  // Right after the one above: it opens the dashboards that scenario leaves behind.
-  ...dashboardUiScenarios,
-  // Right after the one above, which leaves the app in another team: it switches back.
+  // It leaves the app in another team, then switches back.
   ...teamSwitchTasksScenarios,
   // Right after the one above, back on a Task that 404s: its new Task leaves it.
   // It needs the Bot the access scenarios create. It leaves the window split, then closes a pane.
@@ -78,6 +75,8 @@ chain('1b', [
   // Late, as both leave the E2E Bot's last turn failed. The spend limit goes last: it holds the
   // Bot's queue until the limit resets, so no later message reaches its agent.
   ...codexAccountBotScenarios,
+  // Makes a Bot of its own, which it leaves answering.
+  ...forgottenSessionScenarios,
   ...spendLimitScenarios,
   // Self-contained, so they balance the shards from here (#5695): about 37 seconds for slow
   // ps and 36 for each proxy, which 2b no longer waits on.

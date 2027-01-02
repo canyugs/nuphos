@@ -82,6 +82,9 @@ export const TOOL_APPROVAL: Readonly<Record<string, ToolApproval>> = {
   channel_post: MESSAGES,
   channel_create: { none: 'Opens a chat with teammates, and Bots its owner may add.' },
   channel_invite: { none: 'Adds teammates, or Bots its owner may add, to a chat it is in.' },
+  channel_set_instructions: {
+    none: "Checks the group owner's own post asking for it, and the chat shows the change.",
+  },
   message_react: MESSAGES,
   slack_post: CHAT_POSTS,
   slack_react: { none: 'Reacts to the message that started this turn.' },
@@ -91,7 +94,9 @@ export const TOOL_APPROVAL: Readonly<Record<string, ToolApproval>> = {
   meeting_leave: MEETINGS,
 
   save_memory: { none: "Saves for its person, or for the team if that person's role allows it." },
-  create_bot: { none: 'Makes a Bot for its person, with no more access than this conversation.' },
+  create_bot: {
+    none: 'Makes a Bot for its person, with no more access than this conversation, on an agent create_thread could use.',
+  },
   skill_create: SKILLS,
   skill_upsert: SKILLS,
   skill_delete: SKILLS,

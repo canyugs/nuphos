@@ -183,6 +183,12 @@ sudo loginctl enable-linger "$USER"
 
 若要停止服务，在 Linux 上运行 `systemctl --user disable --now nuphos-agent`，在 macOS 上则运行 `nuphos agent` 打印的 `launchctl bootout` 命令。添加运行环境和共享电脑的方式，请见[运行环境与电脑](/zh-Hans/runtimes/overview)。
 
+要从其他设备为这台电脑添加[自定义 ACP](/zh-Hans/agent/custom-acp#从其他设备添加) 程序，请先以运行 `nuphos agent` 的用户身份在这里允许：
+
+```bash
+nuphos agent --allow-custom-acp on   # 改用 off 可再次关闭
+```
+
 ## 命令
 
 **任务**
@@ -213,14 +219,16 @@ sudo loginctl enable-linger "$USER"
 | --- | --- |
 | `nuphos vault enroll` | 把这台机器加入你的[保险库](/zh-Hans/security/vault)。第一台会立即加入，之后的机器需要等待批准。`--name` 设置列表中显示的名称 |
 | `nuphos vault devices` | 列出你保险库中的手机和电脑及其指纹。`*` 标示这一台 |
+| `nuphos vault fingerprint` | 在已加入保险库的远程电脑上运行：打印批准它时要比对的指纹。`--user` 指定它在谁的保险库中，默认是电脑的所有者 |
 | `nuphos vault approve <id>` | 在你核对指纹之后，让一台等待中的手机或电脑读取你的保险库 |
 | `nuphos vault remove-device <id>` | 移除一台手机或电脑。条目不会重新加密，所以请更换它能读取的所有机密 |
 | `nuphos vault set <name>` | 保存一个条目。值从 stdin 读取。新条目只能在这台机器上读取。为已有条目设置新值时，会保留原本可读取它的对象 |
 | `nuphos vault get <name>` | 打印条目的值。在从桌面版 App 加入保险库的电脑上，`--computer` 会以该电脑自己的登录来读取 |
 | `nuphos vault list` / `rm <name>` | 列出条目名称，或删除一个条目 |
 | `nuphos vault team status` | 在端到端加密的团队中：这台机器是否持有团队密钥、密钥是否已备份，以及谁持有它 |
-| `nuphos vault team join` | 在这台机器上请求团队密钥，这台机器必须已在你的保险库中。它会打印供管理员核对的指纹 |
-| `nuphos vault team approve <id>` | 以管理员身份，在你核对指纹之后，把团队密钥交给一台等待中的手机或电脑 |
+| `nuphos vault team join` | 在这台机器上请求团队密钥，这台机器必须已在你的保险库中。它会打印管理员批准时要输入的代码 |
+| `nuphos vault team approve <id> [代码]` | 以管理员身份，输入等待中的手机或电脑显示的代码，把团队密钥交给它。没有附上代码时会询问 |
+| `nuphos vault team code --team <id>` | 在保险库中的远程电脑上运行：显示管理员批准它时要输入的代码。`--user` 指定它在谁的保险库中，默认是电脑的所有者 |
 
 在端到端加密的团队里，没有装桌面版 App、只运行 `nuphos agent` 的电脑也能处理团队的对话。先从桌面版 App 把这台电脑加入你的保险库，再请管理员把团队密钥交给它。在那之前，它会拒绝处理团队的对话。
 

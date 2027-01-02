@@ -5,14 +5,17 @@ import path from 'node:path'
 import { byCodeUnit } from '@/lib/agent/sort-order'
 
 import { collectSkillFiles, getBuiltinSkillsDirectory } from './inject'
+import { refreshScope } from './refresh'
 import { safeJoinUnder } from './safe-path'
 import {
-  getScopeCacheDir,
   getScopeSyncRevision,
   getSkillsCacheRoot,
   isSkillsStoreConfigured,
-  syncScope,
+  readScopeCache,
+  removeReplacedTrees,
 } from './sync'
+
+import type { ScopeCache } from './sync'
 
 const FINGERPRINT_FILE = '.merge-fingerprint'
 
@@ -90,12 +93,14 @@ async function hashBuiltinSkills(): Promise<string> {
   return hash.digest('hex')
 }
 
-async function buildFingerprint(teamId: string | null | undefined): Promise<MergeFingerprint> {
+type ScopeCaches = { global: ScopeCache; team: ScopeCache | null }
+
+async function buildFingerprint({ global, team }: ScopeCaches): Promise<MergeFingerprint> {
   return {
     version: 2,
     builtin: await builtinRevision(),
-    global: await getScopeSyncRevision('global'),
-    team: teamId ? await getScopeSyncRevision(`teams/${teamId}`) : null,
+    global: global.revision,
+    team: team?.revision ?? null,
   }
 }
 
@@ -148,10 +153,9 @@ async function copySkillTree(
 
 async function overlayScopeSkills(
   destRoot: string,
-  scope: string,
+  scopeDir: string,
   builtinNames: Set<string>,
 ): Promise<string[]> {
-  const scopeDir = getScopeCacheDir(scope)
   const names = (await listCachedSkillNames(scopeDir)).filter((name) => !builtinNames.has(name))
 
   for (const name of names) {
@@ -171,7 +175,7 @@ async function treeSkillNames(dir: string): Promise<string[]> {
 }
 
 async function materializeMergeTree(
-  teamId: string | null | undefined,
+  { global, team }: ScopeCaches,
   outDir: string,
 ): Promise<MergedSkillsResult> {
   const builtinNames = await treeSkillNames(getBuiltinSkillsDirectory())
@@ -183,8 +187,8 @@ async function materializeMergeTree(
   }
 
   const reservedNames = new Set(builtinNames)
-  const globalNames = await overlayScopeSkills(outDir, 'global', reservedNames)
-  const teamNames = teamId ? await overlayScopeSkills(outDir, `teams/${teamId}`, reservedNames) : []
+  const globalNames = await overlayScopeSkills(outDir, global.dir, reservedNames)
+  const teamNames = team ? await overlayScopeSkills(outDir, team.dir, reservedNames) : []
 
   return {
     directory: outDir,
@@ -198,6 +202,8 @@ async function materializeMergeTree(
   }
 }
 
+const building = new Map<string, Promise<MergedSkillsResult>>()
+
 /**
  * Merge builtin + global + team cached skills into one directory suitable for
  * createSkillTool and sandbox injection. Builtin names are reserved; custom
@@ -206,23 +212,52 @@ async function materializeMergeTree(
 export async function materializeMergedSkillsDir(
   teamId?: string | null,
 ): Promise<MergedSkillsResult> {
-  const fingerprint = JSON.stringify(await buildFingerprint(teamId))
+  // Read once: the fingerprint and the copied files must come from the same versions.
+  const caches: ScopeCaches = {
+    global: await readScopeCache('global'),
+    team: teamId ? await readScopeCache(`teams/${teamId}`) : null,
+  }
+  const fingerprint = JSON.stringify(await buildFingerprint(caches))
   const outDir = mergeOutputDir(teamId, fingerprint)
   const stored = await readStoredFingerprint(outDir)
 
   if (stored === fingerprint) {
     const layers = { builtinSkills: 0, globalSkills: 0, teamSkills: 0 }
+    const now = new Date()
+
+    // The grace period counts from the last time a tree was handed out, not from its build.
+    await fs.utimes(outDir, now, now)
 
     return { directory: outDir, skillNames: await treeSkillNames(outDir), rebuilt: false, layers }
   }
 
+  // Requests that find the same inputs changed share one build.
+  let running = building.get(outDir)
+
+  if (!running) {
+    running = publishMergeTree(teamId, caches, outDir, fingerprint, stored).finally(() =>
+      building.delete(outDir),
+    )
+    building.set(outDir, running)
+  }
+
+  return running
+}
+
+async function publishMergeTree(
+  teamId: string | null | undefined,
+  caches: ScopeCaches,
+  outDir: string,
+  fingerprint: string,
+  stored: string | null,
+): Promise<MergedSkillsResult> {
   // Build beside the published trees and move the finished tree into place in one rename,
   // so concurrent builds never share files and no reader sees a half-copied tree.
   await fs.mkdir(mergedRoot(), { recursive: true })
   const tmp = await fs.mkdtemp(path.join(mergedRoot(), '.build-'))
 
   try {
-    const result = await materializeMergeTree(teamId, tmp)
+    const result = await materializeMergeTree(caches, tmp)
 
     await fs.writeFile(fingerprintPath(tmp), fingerprint, 'utf8')
     // A tree whose recorded inputs don't match its name was tampered with; replace it.
@@ -232,7 +267,7 @@ export async function materializeMergedSkillsDir(
     await fs.rename(tmp, outDir).catch(async (err: unknown) => {
       if ((await readStoredFingerprint(outDir)) !== fingerprint) throw err
     })
-    await removeOtherTrees(teamId, outDir)
+    await removeReplacedTrees(mergeOutputRoot(teamId), outDir)
 
     return { ...result, directory: outDir }
   } finally {
@@ -240,26 +275,12 @@ export async function materializeMergedSkillsDir(
   }
 }
 
-const REPLACED_TREE_GRACE_MS = 10 * 60_000 // lets readers of a replaced tree finish
-
-async function removeOtherTrees(teamId: string | null | undefined, keep: string): Promise<void> {
-  const root = mergeOutputRoot(teamId)
-  const cutoff = Date.now() - REPLACED_TREE_GRACE_MS
-
-  for (const name of await fs.readdir(root)) {
-    const dir = safeJoinUnder(root, name)
-    const stat = dir === keep ? null : await fs.stat(dir).catch(() => null)
-
-    if (stat && stat.mtimeMs < cutoff) await fs.rm(dir, { recursive: true, force: true })
-  }
-}
-
 export async function resolveSkillsDirectory(teamId?: string | null): Promise<string> {
   if (isSkillsStoreConfigured()) {
     // Side by side: each asks the store, and a turn waits for this answer. A scope that fails
-    // keeps its last-cached revision, or leaves the builtin skills.
+    // or is slow keeps its last-cached revision, or leaves the builtin skills.
     await Promise.allSettled(
-      ['global', ...(teamId ? [`teams/${teamId}`] : [])].map((scope) => syncScope(scope)),
+      ['global', ...(teamId ? [`teams/${teamId}`] : [])].map((scope) => refreshScope(scope)),
     )
   }
 

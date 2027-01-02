@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
+import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import { beforeEach, mock, test } from 'node:test'
 
+import * as scan from '../../../backend/src/lib/secrets/scan-sync.ts'
 import { buildAtlasError } from '../atlas/error.ts'
+import { DESKTOP_CONFIG_PATH } from '../cli-config-path.ts'
 
-import { UNREADABLE, sealField, sealName } from './envelope.ts'
+import { UNREADABLE, openField, sealField, sealName } from './envelope.ts'
 
 import type { Place } from './envelope.ts'
 
@@ -17,8 +21,22 @@ let holdsKey = true
 let approved = true
 let keyFetches = 0
 let teamFetches = 0
+let state = 'on'
 let account = new AbortController()
 
+// Every text the scan for keys reads.
+const scanned: string[] = []
+
+mock.module('../../../backend/src/lib/secrets/scan-sync.ts', {
+  namedExports: {
+    ...scan,
+    redactTokenShapesSync: (text: string) => {
+      scanned.push(text)
+
+      return scan.redactTokenShapesSync(text)
+    },
+  },
+})
 mock.module('../account-request.ts', {
   namedExports: { signedIn: async () => ({ signal: account.signal }) },
 })
@@ -27,7 +45,7 @@ mock.module('../atlas/client.ts', {
     call: async (_method: string, url: string) => {
       teamFetches += 1
 
-      return { encryption: { state: url.includes(TEAM) ? 'on' : 'off' } }
+      return { encryption: { state: url.includes(TEAM) ? state : 'off' } }
     },
   },
 })
@@ -47,8 +65,26 @@ mock.module('./team.ts', {
   },
 })
 
-const { inOrder, openConversation, openNames, sealMessages, sealText, sealTitle, sealTranscript } =
-  await import('./conversation.ts')
+const app = await import('./conversation.ts')
+const {
+  inOrder,
+  openConversation,
+  openNames,
+  sealMessages,
+  sealSettings,
+  sealText,
+  sealTitle,
+  sealTranscript,
+} = app
+
+/** The module as the app loads it at its next start. */
+let starts = 0
+const restarted = () => {
+  starts += 1
+
+  return import(`./conversation.ts?start=${String(starts)}`) as Promise<typeof app>
+}
+const kept = path.join(path.dirname(DESKTOP_CONFIG_PATH), 'encrypted-teams')
 
 const message = { kind: 'message', recordId: SESSION, field: 'text' } as const
 const sealed = (text: string, at: Partial<Place> = {}, version = 1) =>
@@ -66,7 +102,7 @@ const turn = [
   {
     id: 'm2',
     role: 'assistant',
-    parts: [{ type: 'data-steering', data: { text: 'rotate the db password', groupId: 'g1' } }],
+    parts: [{ type: 'data-steering', data: { id: 's1', text: 'rotate the db password' } }],
   },
 ]
 
@@ -84,6 +120,7 @@ test("a plaintext team's turn leaves as it is", async () => {
   assert.equal(await sealMessages(PLAIN_TEAM, SESSION, turn), turn)
   assert.equal(await sealMessages(undefined, SESSION, turn), turn)
   assert.equal(keyFetches, 0)
+  assert.ok(!existsSync(kept))
 })
 
 test("an encrypted team's turn leaves only as ciphertext, and opens back in its conversation", async () => {
@@ -91,8 +128,11 @@ test("an encrypted team's turn leaves only as ciphertext, and opens back in its 
   const wire = JSON.stringify(sent)
 
   assert.doesNotMatch(wire, /deploy the api|thinking out loud|rotate the db password/)
-  assert.match(wire, /https:\/\/files\/a\.png/)
-  assert.deepEqual(await openConversation(TEAM, SESSION, sent), turn)
+  // The server refuses a file by its type alone.
+  const [first, second] = turn
+  const leaves = { ...first, parts: [...(first?.parts.slice(0, 2) ?? []), { type: 'file' }] }
+
+  assert.deepEqual(await openConversation(TEAM, SESSION, sent), [leaves, second])
   // Another conversation or team cannot read it.
   const [moved] = (await openConversation(TEAM, 'session-2', sent)) as typeof turn
 
@@ -171,13 +211,99 @@ test('what a tool was given and answered is sealed again when its message is sen
   assert.equal(await sealMessages(PLAIN_TEAM, SESSION, answers), answers)
 })
 
+test('of a message sent back or uploaded only what the server reads leaves', async () => {
+  const words = 'words from Ann'
+  const call = {
+    toolCallId: 't1',
+    state: 'approval-responded',
+    startedAt: 1,
+    input: { threadId: 'task-1', [words]: 'asked' },
+  }
+  const approval = { id: 'a1', signature: 's', approved: true, source: 'openab' }
+  const said = [
+    {
+      id: 'm1',
+      role: 'user',
+      metadata: {
+        source: 'nuphos',
+        sender: { displayName: words },
+        replyTo: { messageId: 'm0', text: words },
+        mentions: [{ id: 'u1', displayName: words }],
+        turnKind: 'plan-approval',
+      },
+      reactions: [{ emoji: words }],
+      parts: [
+        {
+          ...call,
+          type: 'dynamic-tool',
+          toolName: 'Read',
+          title: words,
+          callProviderMetadata: { cli: { title: words } },
+          authorization: { basis: words },
+          approval: { ...approval, reason: words },
+        },
+        { type: 'text', text: 'hi', state: 'done', providerMetadata: { cli: { note: words } } },
+        { type: 'data-steering', data: { id: 's1', text: 'go on', metadata: { from: words } } },
+      ],
+    },
+  ]
+  const uploaded = await sealTranscript(TEAM, SESSION, { title: '', messages: said })
+
+  for (const sent of [await sealMessages(TEAM, SESSION, said), uploaded.messages]) {
+    assert.doesNotMatch(JSON.stringify(sent), /words from Ann/)
+    assert.deepEqual(await openConversation(TEAM, SESSION, sent), [
+      {
+        id: 'm1',
+        role: 'user',
+        metadata: { mentions: [{ id: 'u1' }], turnKind: 'plan-approval' },
+        parts: [
+          {
+            ...call,
+            type: 'dynamic-tool',
+            toolName: 'Read',
+            input: JSON.stringify(call.input),
+            approval,
+          },
+          { type: 'text', text: 'hi' },
+          { type: 'data-steering', data: { id: 's1', text: 'go on' } },
+        ],
+      },
+    ])
+  }
+})
+
+test('a screenshot a tool answered with is uploaded without its picture', async () => {
+  const image = { type: 'image', mimeType: 'image/png' }
+  const part = (output: object[]) => ({ type: 'tool-browser', toolCallId: 't1', output })
+  const data = 'iVBORw0KGgo'
+  const words = { type: 'text', text: 'Tab 1' }
+  const answer = [{ role: 'assistant', parts: [part([words, { ...image, data }])] }]
+
+  const sent = await sealMessages(TEAM, SESSION, answer)
+
+  // To scan a picture takes seconds.
+  assert.ok(scanned.join().includes(words.text))
+  assert.ok(!scanned.join().includes(data))
+  assert.deepEqual(await openConversation(TEAM, SESSION, sent), [
+    { role: 'assistant', parts: [part([words, image])] },
+  ])
+})
+
 test('a provider key an agent printed is redacted before it is sealed; what a person wrote is not', async () => {
-  const text = `use ghp_${'x9Y2'.repeat(9)}` // Made up.
+  // Both made up.
+  const text = `use ghp_${'x9Y2'.repeat(9)}`
+  const secret = 'wJ4l'.repeat(10)
   const said = ['user', 'assistant'].map((role) => ({
     role,
     parts: [
       { type: 'text', text },
       { type: 'tool', toolCallId: 't', output: text },
+      {
+        type: 'tool',
+        toolCallId: 'u',
+        toolName: text,
+        output: { SecretAccessKey: secret, id: secret },
+      },
     ],
   }))
   const shown = 'use [REDACTED:github-token]'
@@ -190,6 +316,12 @@ test('a provider key an agent printed is redacted before it is sealed; what a pe
       parts: [
         { type: 'text', text: shown },
         { type: 'tool', toolCallId: 't', output: shown },
+        {
+          type: 'tool',
+          toolCallId: 'u',
+          toolName: shown,
+          output: { SecretAccessKey: '[REDACTED:aws-secret]', id: secret },
+        },
       ],
     },
   ])
@@ -204,7 +336,6 @@ test('notices, file paths and memory notes are uploaded sealed, and what a memor
     { type: 'local-file', path: '/home/ann/plan.md' },
     { ...interrupted, message: 'The deploy script stopped' },
     { ...note, text: 'Saved a note' },
-    recalled,
   ]
   const history = [
     {
@@ -236,6 +367,60 @@ test('a team that turned encryption on stays on; one that is off is asked again'
   assert.equal(teamFetches, 2)
 })
 
+test('a team known to encrypt is still known after a restart, and after a full disk until then', async (t) => {
+  t.after(() => {
+    state = 'on'
+  })
+  for (const learn of [
+    (one: typeof app) => one.sealText(TEAM, SESSION, 'steer'),
+    async (one: typeof app) => {
+      one.learn({ id: PLAIN_TEAM })
+      one.learn({ id: PLAIN_TEAM, encryption: { state: 'off' } })
+      one.learn({ id: TEAM, encryption: { state: 'on' } })
+    },
+  ]) {
+    rmSync(kept, { recursive: true, force: true })
+    state = 'on'
+    const first = await restarted()
+
+    assert.deepEqual([first.encrypts(TEAM), first.encrypts()], [false, false])
+    await learn(first)
+    assert.equal(readdirSync(kept).length, 1)
+    state = 'off'
+    const next = await restarted()
+
+    for (const one of [first, next]) {
+      assert.deepEqual(
+        [one.encrypts(TEAM), one.encrypts(), one.encrypts(PLAIN_TEAM)],
+        [true, true, false],
+      )
+      assert.doesNotMatch(await one.sealText(TEAM, SESSION, 'steer'), /steer/)
+      // Without its team, what is sent could belong to the one that encrypts.
+      await assert.rejects(one.sealText(undefined, SESSION, 'steer'), /which team/)
+      await assert.rejects(one.sealTitle(undefined, 'Release notes'), /which team/)
+      assert.equal(await one.sealText(PLAIN_TEAM, SESSION, 'steer'), 'steer')
+    }
+  }
+  rmSync(kept, { recursive: true })
+  writeFileSync(kept, '')
+  state = 'on'
+  const unkept = await restarted()
+  const warn = t.mock.method(console, 'warn', () => undefined)
+
+  assert.equal(await unkept.sealText(undefined, SESSION, 'steer'), 'steer')
+  assert.doesNotMatch(await unkept.sealText(TEAM, SESSION, 'steer'), /steer/)
+  assert.equal(unkept.encrypts(TEAM), true)
+  unkept.learn({ id: TEAM, encryption: { state: 'on' } })
+  assert.deepEqual(
+    warn.mock.calls.map(({ arguments: [, code] }) => code as string),
+    ['EEXIST'],
+  )
+  rmSync(kept)
+  unkept.learn({ id: TEAM, encryption: { state: 'on' } })
+  assert.ok(existsSync(kept), 'kept once the folder can be written')
+  rmSync(kept, { recursive: true })
+})
+
 test('streamed envelopes open as one text, and a title opens as a title', async () => {
   const detail = {
     title: sealed('Release notes', { kind: 'title', field: 'title' }),
@@ -255,7 +440,6 @@ test('a name is sealed the same way everywhere, and opens wherever it is quoted'
 
   assert.match(name, /^sealed-for:name:e2e1\.1\.[\w-]+$/)
   assert.equal(await sealTitle(PLAIN_TEAM, 'Release notes'), 'Release notes')
-  assert.equal(await sealTitle(undefined, 'Release notes'), 'Release notes')
   assert.equal(await sealTitle(TEAM, ''), '')
   assert.deepEqual(
     await openConversation(TEAM, SESSION, { title: name, sender: { displayName: name } }),
@@ -375,4 +559,22 @@ test('frames reach the renderer opened and in order', async () => {
     { type: 'text-delta', delta: 'Hi' },
     { type: 'finish' },
   ])
+})
+
+test('settings for a computer leave sealed for it, its agent and the request, unless the team does not encrypt', async () => {
+  const value = { baseUrl: 'https://gw.example.com', apiKey: 'sk-fake' }
+  const settings = (teamId: string) =>
+    sealSettings(teamId, 'mac', 'setCustomProvider', 'codex', value)
+
+  assert.equal(await settings(PLAIN_TEAM), value)
+  const sent = (await settings(TEAM)) as { sealed: string }
+
+  assert.deepEqual(Object.keys(sent), ['sealed'])
+  const at: Place = { teamId: TEAM, kind: 'message', recordId: 'mac', field: 'call' }
+  const call = JSON.parse(openField((version) => held.get(version)!, at, sent.sealed))
+
+  assert.deepEqual(
+    { device: call.device, tool: call.tool, args: call.args },
+    { device: 'mac', tool: 'setCustomProvider', args: { agent: 'codex', value } },
+  )
 })

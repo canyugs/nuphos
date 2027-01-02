@@ -7,7 +7,6 @@ import { logError, logEvent } from '@/lib/observability'
 import { claimRun } from '@/lib/redis'
 
 import { getConversationBySessionId } from './db'
-import { enqueuePendingUserMessage } from './pending-messages'
 import {
   hasQueuedTranscriptMessage,
   requeuePendingAtHead,
@@ -110,8 +109,8 @@ export function queuedTurnSettled(userId: string, sessionId: string): void {
  * release that follows. Only the head's count sets that wait. A head held by
  * the usage limit says so, with its reset when known, until its next try.
  * `waiting` when the head never left the queue (requeuePendingAtHead).
- * `offlineSince` only from a try that found the computer away: any other try
- * reached it, so an earlier wait is over.
+ * `offlineSince` only from a try that found the computer away, and `uncheckedSince`
+ * from a wait on the account lookup: any other try got past both, so an earlier wait is over.
  */
 export async function requeueTurnQueue(
   userId: string,
@@ -122,39 +121,44 @@ export async function requeueTurnQueue(
     usage,
     waiting = false,
     offlineSince,
+    uncheckedSince,
+    retryAfter: later,
   }: {
     usage?: NonNullable<PendingUserMessage['usageHold']> | false
     waiting?: boolean
     offlineSince?: string
+    uncheckedSince?: string
+    retryAfter?: string
   } = {},
 ): Promise<void> {
-  const behind = carried.map((entry) => ({ ...entry, offlineSince: undefined }))
+  const behind = carried.map((entry) => ({
+    ...entry,
+    offlineSince: undefined,
+    uncheckedSince: undefined,
+  }))
 
   if (!queued) {
-    for (const entry of behind) {
-      // The one already waiting under this id stays. The log carries no content.
-      if ((await enqueuePendingUserMessage(userId, sessionId, entry)) === 'conflict')
-        logEvent('warn', 'agent.pending_messages.requeue_conflict', {
-          user_id: userId,
-          session_id: sessionId,
-          message_id: entry.id,
-        })
-    }
+    await requeuePendingAtHead(userId, sessionId, behind, { unlessWaiting: true })
 
     return
   }
-  // A try that found the computer away is no refusal: the count starts over.
-  const attempts = offlineSince ? 1 : (queued.attempts ?? 0) + 1
+  // A try that found the computer away or the lookup failing is no refusal: the count starts over.
+  const attempts = offlineSince || uncheckedSince ? 1 : (queued.attempts ?? 0) + 1
   const now = Date.now()
   // Each try reads the whole history. A runtime still refusing after a few quick
   // ones is busy for minutes, so every replica's backstop and retry wait it out.
   // A known end of the wait, such as a usage reset, is waited out from the first try.
   const waited = attempts >= QUICK_REFUSALS
   const reset = Math.min(Date.parse((usage || undefined)?.until ?? ''), now + USAGE_WAIT_MS)
-  const retryAfter =
-    reset > now
-      ? new Date(reset).toISOString()
-      : (waited && new Date(now + REFUSED_WAIT_MS).toISOString()) || undefined
+  const resetAhead = reset > now
+  // Out of usage with no reset ahead, each wait doubles, up to the hourly look. Only
+  // such refusals in a row count, not the busy tries or known resets before them.
+  const unknownTries = usage && !resetAhead ? (queued.usageHold?.unknownTries ?? 0) + 1 : 0
+  const doublings = Math.max(0, unknownTries - QUICK_REFUSALS)
+  const wait = Math.min(REFUSED_WAIT_MS * 2 ** doublings, USAGE_WAIT_MS)
+  const retryAfter = resetAhead
+    ? new Date(reset).toISOString()
+    : (waited && new Date(now + wait).toISOString()) || later
 
   // A refused turn already closed its stream with `queued` + `atlas-stream-done`,
   // and clients ignore any activeRun whose streamId already ended. Rotate the
@@ -175,12 +179,13 @@ export async function requeueTurnQueue(
         attempts,
         retryAfter,
         refusedAt: retryAfter && new Date(now).toISOString(),
-        usageHold: usage || undefined,
+        usageHold: usage ? { ...usage, ...(unknownTries && { unknownTries }) } : undefined,
         offlineSince,
+        uncheckedSince,
       },
       ...behind.map((entry) => ({ ...entry, attempts: (entry.attempts ?? 0) + 1 })),
     ],
-    waiting,
+    { waiting },
   )
 }
 

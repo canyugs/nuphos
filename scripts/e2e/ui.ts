@@ -1,5 +1,6 @@
 // What a person does in the app that most scenarios repeat.
 import { until } from './processes.ts'
+import { avatarMenu } from './team-menu.ts'
 
 import type { Desktop } from './desktop.ts'
 import type { Stack } from './stack.ts'
@@ -73,9 +74,19 @@ export async function pickInRow(page: Page, row: string, item: RegExp) {
   // Keys only: the menu opens upward, so a computer that joins while it is open slides another
   // row under the pointer (#5902), and hovering a row the pointer already rests on does not
   // open its submenu again.
+  let pressed = false
+
   await until(`${row}'s runtime to take the key`, async () => {
-    await trigger.press('ArrowRight', { timeout: 2_000 })
-    await (await runtime()).press('Enter', { timeout: 2_000 })
+    // A menu the pick already closed has no row left to press.
+    if (!pressed || (await page.getByRole('menu').first().isVisible())) {
+      await trigger.press('ArrowRight', { timeout: 2_000 })
+      const choice = await runtime()
+
+      await choice.waitFor({ timeout: 2_000 })
+      // Set first: Enter can take the pick and its step still time out.
+      pressed = true
+      await choice.press('Enter', { timeout: 2_000 })
+    }
     await page.getByRole('menu').first().waitFor({ state: 'hidden', timeout: 2_000 })
 
     return true
@@ -160,9 +171,25 @@ export async function openBotTask(page: Page) {
     .click()
 }
 
+// History's shortcuts: ⌘[ / ⌘] on macOS, Alt+← / Alt+→ elsewhere.
+export const BACK_KEY = process.platform === 'darwin' ? 'Meta+BracketLeft' : 'Alt+ArrowLeft'
+export const FORWARD_KEY = process.platform === 'darwin' ? 'Meta+BracketRight' : 'Alt+ArrowRight'
+
+/** The sidebar header's "+" on the Tasks page, then "New task". */
+export async function pickNewTask(page: Page) {
+  await page.getByRole('button', { name: 'New', exact: true }).click()
+  await page.getByRole('menuitem', { name: /^New task/ }).click()
+}
+
+/** Stats sits in the avatar menu. */
+export async function openStats(page: Page) {
+  await avatarMenu(page).click()
+  await page.getByRole('menuitem', { name: 'Stats', exact: true }).click()
+}
+
 export async function newTask(page: Page) {
   await page.getByRole('tab', { name: 'Tasks' }).click()
-  await page.getByRole('button', { name: 'New task', exact: true }).click()
+  await pickNewTask(page)
   // Until the Bot chat left behind is gone, its details' controls show beside the new Task's.
   await page.getByRole('complementary', { name: 'Bot details' }).waitFor({ state: 'hidden' })
 }
@@ -195,3 +222,24 @@ export async function escapeRuntimeSettings(page: Page) {
 /** The number on the sidebar's Inbox tab, 0 without one. */
 export const inboxBadge = async (page: Page) =>
   Number((await page.locator('.sidebar-page-tab:has(#sidebar-inbox-tab)').innerText()).trim() || 0)
+
+/** Waits for the failure, then for Desktop to stop sending the turn again: it shows the sentence
+ *  while retries are still going, and their errors would fail the next scenario. */
+export async function turnFailed(page: Page, sentence: string) {
+  await page.getByText(sentence).filter({ visible: true }).first().waitFor({ timeout: 120_000 })
+  await until(
+    'the failed turn to end',
+    async () =>
+      (await page.locator('button[title="Stop"]').filter({ visible: true }).count()) === 0,
+  )
+}
+
+/** Opens Add account on `computer` and picks the runtime; Continue is left to the caller. */
+export async function addAccount(page: Page, computer: string, runtime: string) {
+  await page.getByRole('button', { name: `Add account on ${computer}`, exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add account' })
+
+  if (runtime !== 'Claude Code' && runtime !== 'Codex')
+    await dialog.getByRole('button', { name: 'More runtimes' }).click()
+  await dialog.getByRole('button', { name: new RegExp(`^${runtime}`) }).click()
+}

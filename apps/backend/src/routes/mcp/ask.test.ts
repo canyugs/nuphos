@@ -4,6 +4,7 @@ import '@/routes/agent'
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { ObjectId } from 'mongodb'
 
+import { buildPendingUserMessage } from '@/lib/agent/pending-messages'
 import { AppError } from '@/lib/errors'
 import { useAgentDb } from '@/lib/test/doubles/agent-db'
 import { useAutoModeStore } from '@/lib/test/doubles/auto-mode-store'
@@ -33,6 +34,7 @@ let stored: AgentConversation | null
 let participant: boolean
 let answered: { requestId: string; answer: unknown; actor: string }[]
 let answeredByAgent: unknown[] = []
+let answeredVersions: (string | undefined)[] = []
 // The kind of sender each answer was given as.
 let answeredAs: (string | undefined)[]
 let refuse: AppError | undefined
@@ -50,6 +52,9 @@ let lastQuery: Record<string, unknown> | undefined
 let refuseRun: AppError | undefined
 // What the claim took from the queue for this turn.
 let carried: PendingUserMessage[]
+// The queue's write fails, and what the conversation then keeps.
+let queueDown = false
+let kept: { id: string; role: string; parts: { type: string; text?: string }[] }[] = []
 let requeued: { carried: PendingUserMessage[]; queued?: PendingUserMessage }[]
 
 // Only a real-looking team id is looked up; 't1' never is.
@@ -95,11 +100,12 @@ useRuntimeModels({
 })
 useConversationComputer({ canReplyIn: async () => participant })
 useDecisionAnswer({
-  answerDecision: async ({ requestId, answer, actor, byAgent }) => {
+  answerDecision: async ({ requestId, answer, actor, byAgent, expectedVersion }) => {
     if (refuse) throw refuse
     answeredByAgent.push(byAgent)
+    answeredVersions.push(expectedVersion)
     answered.push({ requestId, answer, actor: actor.id })
-    answeredAs.push(actor.sentBy?.type)
+    answeredAs.push(actor.sent?.sender?.type)
   },
 })
 let running = false
@@ -130,6 +136,7 @@ const runtimeRequests = useFakeRuntimeRequests()
 
 useSessionReleased({
   requeueTurnQueue: async (_userId, _sessionId, rest, queued) => {
+    if (queueDown) throw new Error('The message could not be kept in the queue. Send it again.')
     requeued.push({ carried: rest, queued })
   },
 })
@@ -168,10 +175,19 @@ useAgentDb({
     },
   // The answer is the newest assistant message alone, not a scan of the transcript.
   getLatestAssistantMessage: async () =>
-    ({ role: 'assistant', parts: [{ type: 'text', text: 'Done.' }] }) as never,
+    (kept.findLast((message) => message.role === 'assistant') ?? {
+      role: 'assistant',
+      parts: [{ type: 'text', text: 'Done.' }],
+    }) as never,
+  appendConversationMessages: (async (args: { messages: typeof kept }) => {
+    kept.push(...args.messages)
+
+    return true
+  }) as never,
 })
 
 const { nuphosAsk } = await import('./ask')
+const { nuphosCheck } = await import('./check')
 const { toolsForContext } = await import('./tools')
 const ME = 'a'.repeat(24)
 const ctx = { userId: ME, principal: signIn(ME) }
@@ -183,6 +199,7 @@ beforeEach(() => {
   stored = session()
   participant = false
   answered = []
+  answeredVersions = []
   answeredAs = []
   refuse = undefined
   runs = []
@@ -198,6 +215,8 @@ beforeEach(() => {
   refuseRun = undefined
   requeued = []
   carried = []
+  queueDown = false
+  kept = []
 })
 
 describe('nuphos_ask request_id', () => {
@@ -208,6 +227,12 @@ describe('nuphos_ask request_id', () => {
     expect(answered).toEqual([{ requestId: 'q1', answer: { text: 'eu' }, actor: ME }])
     expect(runs).toEqual([])
     expect(events).toEqual([{ event: 'decision.answered', data: { requestId: 'q1', via: 'mcp' } }])
+  })
+
+  test('forwards expected_version to the answer resolution', async () => {
+    await nuphosAsk({ ...answer, expected_version: 'version-1' }, ctx)
+
+    expect(answeredVersions).toEqual(['version-1'])
   })
 
   test('records which CLI token answered', async () => {
@@ -233,6 +258,38 @@ describe('nuphos_ask request_id', () => {
 
     expect(result.isError).toBe(true)
     expect(result.content[0]).toMatchObject({ text: 'Answer this question in its own card' })
+  })
+
+  test('a changed question is refused with decision_changed, distinct from no longer open', async () => {
+    refuse = new AppError(409, 'decision_changed', 'This question changed after it was read.')
+    const changed = await nuphosAsk({ ...answer, expected_version: 'old-version' }, ctx)
+
+    expect(changed.isError).toBe(true)
+    expect(changed.structuredContent).toEqual({
+      error: { code: 'decision_changed', message: 'This question changed after it was read.' },
+    })
+    expect(changed.content[0]).toMatchObject({ text: expect.stringContaining('decision_changed') })
+
+    refuse = new AppError(409, 'decision_already_answered', 'This question is no longer open')
+    const closed = await nuphosAsk(answer, ctx)
+
+    expect(closed.isError).toBe(true)
+    expect(closed.structuredContent).toEqual({
+      error: { code: 'decision_already_answered', message: 'This question is no longer open' },
+    })
+    expect(answered).toEqual([])
+  })
+
+  test('expected_version is refused without request_id', async () => {
+    const result = await nuphosAsk(
+      { prompt: 'Go', team_id: 't1', session_id: 's1', expected_version: 'v1' },
+      ctx,
+    )
+
+    expect(result.isError).toBe(true)
+    expect(result.content[0]).toMatchObject({
+      text: expect.stringContaining('expected_version'),
+    })
   })
 })
 
@@ -269,6 +326,26 @@ describe('nuphos_ask while the session is queued', () => {
 
     expect(result.held).toBeUndefined()
     expect(result.progress.message).toContain('is queued')
+  })
+})
+
+describe('nuphos_check while the session is queued', () => {
+  test('a queued prompt is still running, not completed with the previous answer', async () => {
+    queuedBehind = [{ source: 'mcp' }]
+    const result = body(await nuphosCheck({ session_id: 's1' }, ctx))
+
+    expect(result).toMatchObject({ status: 'running' })
+    expect(result.answer).toBeUndefined()
+    expect(result.progress.message).toContain('is queued')
+  })
+
+  // No turn the owner's queue starts takes it, so waiting for it would never end.
+  test('a teammate’s queued prompt does not hold back the owner’s answer', async () => {
+    stored = session(ME)
+    queuedBehind = [{ source: 'mcp', actorUserId: 'teammate' }]
+    const result = body(await nuphosCheck({ session_id: 's1' }, ctx))
+
+    expect(result).toMatchObject({ status: 'completed', answer: 'Done.' })
   })
 })
 
@@ -573,6 +650,45 @@ describe('nuphos_ask request_id on a tool authorization', () => {
       expect(result.isError).toBe(true)
     }
     expect(runtimeRequests.records.get('s1:w1')?.decision).toBeNull()
+  })
+
+  test('a decisions-only token cannot approve a tool authorization', async () => {
+    waiting(ME)
+    const result = await nuphosAsk(
+      { ...answer, request_id: 'w1', prompt: 'approve' },
+      { ...ctx, scopes: ['decisions'] },
+    )
+
+    expect(result.isError).toBe(true)
+    const message = result.content[0]?.type === 'text' ? result.content[0].text : ''
+
+    expect(message).toContain('decisions scope')
+    expect(message).toContain('tool call')
+    expect(runtimeRequests.records.get('s1:w1')?.decision).toBeNull()
+    expect(answered).toEqual([])
+    expect(events).toEqual([])
+  })
+
+  test('expected_version on a tool authorization is refused instead of ignored', async () => {
+    waiting(ME)
+    const result = await nuphosAsk(
+      {
+        ...answer,
+        request_id: 'w1',
+        prompt: 'approve',
+        expected_version: 'version-1',
+      },
+      ctx,
+    )
+
+    expect(result.isError).toBe(true)
+    const message = result.content[0]?.type === 'text' ? result.content[0].text : ''
+
+    expect(message).toContain('expected_version')
+    expect(message).toContain('tool approval')
+    expect(runtimeRequests.records.get('s1:w1')?.decision).toBeNull()
+    expect(answered).toEqual([])
+    expect(events).toEqual([])
   })
 
   test("a participant cannot decide the owner's tool call: it is not theirs to approve", async () => {
@@ -934,6 +1050,25 @@ describe('nuphos_ask the runtime refuses for now', () => {
 
     expect(result).toMatchObject({ status: 'running', session_id: 's1' })
     expect(requeued).toHaveLength(1)
+  })
+
+  test('one that cannot be queued again fails the next check, and nothing is lost unsaid', async () => {
+    refuseRun = new AppError(409, 'runtime_not_accepting_message', 'Loading the session…')
+    queueDown = true
+    carried = [buildPendingUserMessage({ renderedText: 'Earlier.', source: 'agent.resource' })]
+
+    await nuphosAsk({ prompt: 'Next.', team_id: 't1', session_id: 's1', wait: false }, ctx)
+    await Bun.sleep(20)
+    const check = body(await nuphosCheck({ session_id: 's1' }, ctx))
+
+    expect(check).toMatchObject({ status: 'failed', error: { code: 'turn_interrupted' } })
+    expect(check.error.message).toContain('could not be kept waiting')
+    expect(kept.flatMap((message) => message.parts.map((part) => part.text))).toEqual([
+      'Earlier.',
+      'The message above was not sent: it could not be kept waiting.',
+      'Next.',
+      undefined,
+    ])
   })
 
   test('another failure is not requeued', async () => {

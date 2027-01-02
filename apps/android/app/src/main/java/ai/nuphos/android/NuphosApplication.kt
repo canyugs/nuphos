@@ -6,6 +6,7 @@ import ai.nuphos.android.session.AuthSession
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 
 class NuphosApplication : Application() {
     lateinit var incomingShares: ai.nuphos.android.session.IncomingShares
@@ -14,12 +15,16 @@ class NuphosApplication : Application() {
         private set
     val incomingShareScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
 
-    val whatsNew by lazy { ai.nuphos.android.session.WhatsNew(getSharedPreferences("nuphos.whats-new", MODE_PRIVATE)) }
+    val whatsNew by lazy {
+        ai.nuphos.android.session.WhatsNew(getSharedPreferences("nuphos.whats-new", MODE_PRIVATE),
+            sitePrefix = { ai.nuphos.android.data.ChangelogFeed.sitePrefix(resources.configuration.locales) })
+    }
 
     /** The system's assist gesture, answered by the signed-in home screen. */
     val assistRequests = ai.nuphos.android.session.AssistRequests()
 
     val conversationLinks = ai.nuphos.android.session.PendingConversationLink()
+    val computersLink = kotlinx.coroutines.flow.MutableStateFlow<ai.nuphos.android.session.ComputersLink?>(null)
     lateinit var localNotifications: ai.nuphos.android.notifications.LocalNotifications
         private set
     lateinit var tokenStore: TokenStore
@@ -51,14 +56,33 @@ class NuphosApplication : Application() {
 
     private val privacyPreferences by lazy { getSharedPreferences("nuphos.privacy", MODE_PRIVATE) }
 
-    /** Account › Privacy › Send usage data, as iOS: on unless turned off, kept on this device only. */
+    /** Account › Privacy › Send usage data, as iOS: on unless turned off, stored on this device. */
     var sendUsageData by mutableStateOf(true)
         private set
 
     fun updateSendUsageData(enabled: Boolean) {
         sendUsageData = enabled
         privacyPreferences.edit().putBoolean("sendUsageData", enabled).apply()
+        authSession.token?.let(::reportUsageData)
     }
+
+    /**
+     * Server-side usage analytics follows the choice too. Sent again on sign-in and resume, so a choice made
+     * earlier or offline arrives; nothing is sent while the person never touched it.
+     */
+    fun reportUsageData(token: String) {
+        if (!privacyPreferences.contains("sendUsageData")) return
+        val id = privacyPreferences.getString("installationId", null) ?: java.util.UUID.randomUUID().toString()
+            .also { privacyPreferences.edit().putString("installationId", it).apply() }
+        // One at a time, each reading the choice as it is sent, so the newest one lands last.
+        val previous = usageReport
+        usageReport = incomingShareScope.launch {
+            previous?.join()
+            runCatching { ai.nuphos.android.data.AccountApi(token).setUsageData(id, sendUsageData) }
+        }
+    }
+
+    private var usageReport: kotlinx.coroutines.Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -86,10 +110,13 @@ class NuphosApplication : Application() {
         ai.nuphos.android.session.AiAccess.onRevoked = { pushNotifications.reset(clearPending = false); incomingShares.identityReset() }
         ai.nuphos.android.vault.TeamKeys.install(this)
         authSession.onIdentityReset = {
-            ai.nuphos.android.vault.TeamKeys.identityReset()
+            ai.nuphos.android.vault.TeamKeys.lock()
             // The phone's own runtime never keeps serving the previous account (#6328).
             ai.nuphos.android.phone.PhoneRuntime.identityReset()
             pushNotifications.reset()
+            // A link waiting to open belongs to the account that received it.
+            // Signing in starts an identity too; a link waiting for that sign-in is kept.
+            if (authSession.user != null) computersLink.value = null
             // An unfinished Archive Bot is the account's own business.
             ai.nuphos.android.session.BotArchiveIssues.clearAll()
             incomingShares.identityReset()

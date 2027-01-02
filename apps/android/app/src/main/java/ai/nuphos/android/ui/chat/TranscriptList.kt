@@ -1,6 +1,7 @@
 package ai.nuphos.android.ui.chat
 
 import ai.nuphos.android.ui.components.LocalNuphosChromeInsets
+import ai.nuphos.android.ui.components.nuphosClearOfTopBar
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.DragInteraction
@@ -70,6 +71,7 @@ private fun messageRowSpacing(row: ChatRow): Dp = when (row) {
     is ChatRow.Memory, is ChatRow.MemoryRecall, is ChatRow.Downloads -> 14.dp
     is ChatRow.Activity, is ChatRow.Hint, is ChatRow.Event -> 18.dp
     is ChatRow.Answered -> 6.dp
+    is ChatRow.Question -> 14.dp
     // Under the emoji, the space its message would have had: a person's message 22, an answer 28.
     is ChatRow.Reactions -> if (row.mine) 22.dp else 28.dp
     // Android's own 1 dp end marker: it adds nothing under the last row.
@@ -79,6 +81,7 @@ private fun messageRowSpacing(row: ChatRow): Dp = when (row) {
 /**
  * Follow content only while the reader is at the end or explicitly asks for it.
  * [bottomInset] is what the screen lays over the list's bottom edge: the last row and the button stay above it.
+ * [jumpTo] is a row to bring to the top once, in place of the end; [onJumped] says it is there.
  */
 @Composable
 internal fun TranscriptList(
@@ -87,9 +90,11 @@ internal fun TranscriptList(
     modifier: Modifier = Modifier,
     state: LazyListState = rememberLazyListState(),
     bottomInset: Dp = 0.dp,
+    jumpTo: String? = null,
+    onJumped: () -> Unit = {},
     content: @Composable (ChatRow) -> Unit,
 ) {
-    var following by remember(state) { mutableStateOf(true) }
+    var following by remember(state) { mutableStateOf(jumpTo == null) }
     var autoScrolling by remember(state) { mutableStateOf(false) }
     var userScrolling by remember(state) { mutableStateOf(false) }
     var seenRequest by remember(state) { mutableStateOf(latestRequest) }
@@ -150,6 +155,24 @@ internal fun TranscriptList(
     }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val jumped by rememberUpdatedState(onJumped)
+    val shown by rememberUpdatedState(rows)
+    LaunchedEffect(state, jumpTo) {
+        if (jumpTo == null) return@LaunchedEffect
+        following = false
+        autoScrolling = true
+        try {
+            // Two frames: a scroll to the end that was already under way finishes first.
+            repeat(2) { withFrameNanos { } }
+            val index = shown.indexOfFirst { it.id == jumpTo }
+            if (index >= 0) state.scrollToItem(index)
+            // At the end anyway: keep following it.
+            following = !state.canScrollForward
+        } finally {
+            autoScrolling = false
+        }
+        jumped()
+    }
     val scrollToLatest = stringResource(R.string.chat_scroll_to_latest)
     Box(modifier) {
         LazyColumn(
@@ -165,7 +188,7 @@ internal fun TranscriptList(
         // iOS `latestButton` (TranscriptList.swift:189-203): a filled, neutral capsule with the Lucide arrow, 16 from the side and 12 up.
         if (!following) Surface(
             onClick = { following = true; jumpRequest++ },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp + bottomInset).size(40.dp)
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp + bottomInset).nuphosClearOfTopBar().size(40.dp)
                 .semantics { contentDescription = scrollToLatest },
             shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurface,
         ) { Box(contentAlignment = Alignment.Center) { Icon(painterResource(R.drawable.chat_lucide_arrow_down), null, Modifier.size(18.dp)) } }

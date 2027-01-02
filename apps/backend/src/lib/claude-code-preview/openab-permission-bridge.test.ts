@@ -1,4 +1,6 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
+
+import * as posthog from '@/lib/posthog'
 
 import {
   OPENAB_PERMISSION_DECISION_TIMEOUT_MS,
@@ -81,6 +83,32 @@ describe('OpenAB permission bridge', () => {
     expect(superseded).toEqual([{ userId: 'actor-1', sessionId: 'conversation-1' }])
     expect(frames.some((frame) => frame.type === 'tool-approval-request')).toBe(false)
     expect(outcome).toEqual({ outcome: { outcome: 'cancelled' } })
+  })
+
+  test('analytics for a superseded approval names no one beyond its distinct id', async () => {
+    const capture = spyOn(posthog, 'capture').mockImplementation(() => {})
+
+    await handleOpenAbPermissionRequest(
+      {
+        userId: 'actor-1',
+        conversationOwnerUserId: 'owner-1',
+        conversationId: 'conversation-1',
+        request,
+        emit: () => undefined,
+        handleTool: () => undefined,
+      },
+      {
+        turnFullAccess: async () => false,
+        registerWait: async (args) => ({ ...args, waitId: 'wait-1', createdAt: 1 }),
+        awaitDecision: async () => ({ timedOut: true as const }),
+        hasPendingMessages: async () => true,
+        supersedePermissions: async () => 1,
+      },
+    )
+
+    expect(capture.mock.calls).toHaveLength(1)
+    expect(JSON.stringify(capture.mock.calls[0]?.[1]?.properties)).not.toMatch(/actor-1|owner-1/)
+    capture.mockRestore()
   })
 
   test.each([true, false])(
@@ -602,6 +630,11 @@ describe('OpenAB permission bridge in an automatic turn nobody is watching', () 
       title: 'mcp__nuphos-tools__message_react',
       rawInput: { channelId: 'woke-1', messageId: 'm-1', emoji: '👀', action: 'add' },
     },
+    // Keeping that group's instructions, which its owner's post there asked for.
+    {
+      title: 'mcp__nuphos-tools__channel_set_instructions',
+      rawInput: { channelId: 'woke-1', messageId: 'm-1', instructions: 'Ada leads.' },
+    },
   ])('runs $title without asking', async (call) => {
     const { outcome, frames } = ask({ toolCallId: 'read-1', ...call })
 
@@ -618,6 +651,10 @@ describe('OpenAB permission bridge in an automatic turn nobody is watching', () 
     { title: 'mcp__nuphos-tools__memory_get', rawInput: { query: 'q' } },
     // Posting anywhere but the channel that woke the turn still needs a person.
     { title: 'mcp__nuphos-tools__channel_post', rawInput: { channelId: 'other-2', text: 'hi' } },
+    {
+      title: 'mcp__nuphos-tools__channel_set_instructions',
+      rawInput: { channelId: 'other-2', messageId: 'm-1', instructions: 'Ada leads.' },
+    },
     // Reacting in another channel, or in the Bot's own conversation, still needs a person too.
     {
       title: 'mcp__nuphos-tools__message_react',

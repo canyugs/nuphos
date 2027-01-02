@@ -30,6 +30,7 @@ import Darwin
 import IOKit.pwr_mgt
 import ScreenCaptureKit
 import VideoToolbox
+import os
 
 setvbuf(stdout, nil, _IOLBF, 0)
 // A viewer that leaves mid-write must not take the host down with it.
@@ -802,12 +803,20 @@ nonisolated final class Viewer: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         stream.startCapture { [weak self] error in
             if let error { self?.stream(stream, didStopWithError: error) }
         }
+        // A capture can start and never deliver a frame, with no error to log (#6471).
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self else { return }
+            lock.lock()
+            let silent = stream === self.stream && latest == nil
+            lock.unlock()
+            if silent { os_log(.error, "capture started, but no frame after 5 s (screen locked: %{public}d, display asleep: %{public}d)", screenIsLocked(), CGDisplayIsAsleep(display.displayID) != 0) }
+        }
     }
 
     /// The capture did not start, or macOS stopped it: no picture comes any more, so the viewer is
     /// let go and connects again, instead of keeping the last one (#7873).
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        fputs("mac-screen-host: capture failed: \(error)\n", stderr)
+        os_log(.error, "capture failed: %{public}@", "\(error)")
         // Stop Sharing, on this Mac: over for every viewer. The code tells Nuphos not to start again
         // for one that only reconnects (startHost in mac-screen.ts).
         if (error as? SCStreamError)?.code == .userStopped { leave(3) }
@@ -978,6 +987,7 @@ nonisolated final class Viewer: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private func finish() {
         stream?.stopCapture { _ in }
         lock.lock()
+        stream = nil
         cursorWatch?.cancel()
         cursorWatch = nil
         let window = fitted
@@ -1052,6 +1062,28 @@ func viewerCount(_ change: Int) {
 }
 viewerCount(0)
 
+func screenIsLocked() -> Bool {
+    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}
+
+// A locked Mac turns its display off after seconds, and there is nothing left to capture. So the
+// display stays awake while somebody watches a locked Mac; an unlocked one keeps its own timer.
+nonisolated(unsafe) var displayAwake: IOPMAssertionID = 0
+let lockWatch = DispatchSource.makeTimerSource(queue: .main)
+lockWatch.schedule(deadline: .now(), repeating: 1)
+lockWatch.setEventHandler {
+    let wanted = viewers > 0 && screenIsLocked()
+    guard wanted != (displayAwake != 0) else { return }
+    if wanted {
+        IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                    "Somebody is watching this locked Mac's screen" as CFString, &displayAwake)
+    } else {
+        IOPMAssertionRelease(displayAwake)
+        displayAwake = 0
+    }
+}
+lockWatch.activate()
+
 Thread.detachNewThread {
     while true {
         let fd = accept(server, nil, nil)
@@ -1074,7 +1106,7 @@ Thread.detachNewThread {
                     return content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
                 })
                 guard let display else {
-                    fputs("mac-screen-host: no display to show, even after waking it\n", stderr)
+                    os_log(.error, "no display to show, even after waking it")
                     Darwin.close(fd)
                     return
                 }
@@ -1085,7 +1117,7 @@ Thread.detachNewThread {
                     viewerCount(-1)
                 }
             } catch {
-                fputs("mac-screen-host: no screen: \(error)\n", stderr)
+                os_log(.error, "no screen: %{public}@", "\(error)")
                 Darwin.close(fd)
             }
         }

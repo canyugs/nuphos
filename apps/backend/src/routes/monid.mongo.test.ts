@@ -31,9 +31,12 @@ type Handler = () => Response | Promise<Response>
 let seen: Seen[] = []
 let onRun: Handler = () => Response.json({})
 let onRunGet: Handler = () => Response.json({})
+let onControls: Handler = () => Response.json({})
 let catalogFails = false
+let catalogAsked: (string | null)[] = []
 let server: ReturnType<typeof Bun.serve>
 const saved = { ...config.monid }
+const savedEntitlementsUrl = config.entitlementsUrl
 const logged: string[] = []
 
 const app = new Hono<{ Variables: TeamAuthVariables }>()
@@ -131,18 +134,37 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
           body: await req.text(),
         }
 
+        // The entitlements service: a plan with 3 USD for TEAM, none for the other.
+        if (url.pathname.endsWith('/allowed/monid')) {
+          return Response.json(
+            url.pathname.includes(TEAM.toHexString())
+              ? { allowed: true, limitUsd: 3 }
+              : { allowed: false, code: 'monid_not_included', message: 'Not in your plan.' },
+          )
+        }
+
         if (url.pathname === '/public/v1/endpoints') {
           if (catalogFails) return new Response('down', { status: 500 })
 
-          return url.searchParams.get('cursor') === 'p2'
-            ? Response.json({ items: [{ provider: 'exa', endpoint: '/search' }] })
-            : Response.json({ items: [READ_ONLY], cursor: 'p2' })
+          const provider = url.searchParams.get('provider')
+
+          catalogAsked.push(provider)
+          if (provider === null || provider === READ_ONLY.provider)
+            return Response.json({ items: [READ_ONLY] })
+          if (provider === 'exa') {
+            return url.searchParams.get('cursor') === 'p2'
+              ? Response.json({ items: [{ provider: 'exa', endpoint: '/search' }] })
+              : Response.json({ items: [], cursor: 'p2' })
+          }
+
+          return Response.json({ items: [] })
         }
         seen.push(entry)
         if (req.headers.get('authorization') !== `Bearer ${KEY}`) {
           return Response.json({ error: 'Invalid API key' }, { status: 401 })
         }
         if (url.pathname === '/v1/run') return onRun()
+        if (url.pathname.endsWith('/controls')) return onControls()
         if (url.pathname.startsWith('/v1/runs/')) return onRunGet()
 
         return Response.json({ ok: true, path: url.pathname, search: url.search })
@@ -165,7 +187,6 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
         ownerID: MEMBER,
         contactEmails: [],
         members: [{ userId: MEMBER, role: 'EDITOR' as const, joinedAt: now }],
-        ...(id === TEAM ? { monidMonthlyIncludedUsd: 3 } : {}),
         createdAt: now,
         updatedAt: now,
       })),
@@ -173,6 +194,7 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
   })
 
   beforeEach(async () => {
+    config.entitlementsUrl = `http://127.0.0.1:${String(server.port)}`
     config.monid = {
       apiKey: KEY,
       upstreamUrl: `http://127.0.0.1:${String(server.port)}`,
@@ -184,6 +206,29 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
     catalogFails = false
     onRun = () => Response.json(finished(RUN_A, 0))
     onRunGet = () => Response.json({})
+    onControls = () =>
+      Response.json({
+        items: [
+          {
+            controlType: 'WORKSPACE_WALLET_BALANCE',
+            controlId: 'control-test',
+            runId: 'run-test',
+            status: 'BLOCKED',
+            holdAmount: 0.5,
+            settledAmount: null,
+            snapshot: {
+              type: 'WORKSPACE_WALLET_BALANCE',
+              limitAmount: 10,
+              availableAmount: 0.25,
+              heldAmount: 0.75,
+              syncedAt: '2026-01-01T00:00:00.000Z',
+            },
+            createdAt: '2026-01-01T00:00:00.000Z',
+            settledAt: null,
+          },
+        ],
+        cursor: null,
+      })
     const teamIds = [TEAM, UNPLANNED].map((id) => id.toHexString())
 
     await monidSpend().deleteMany({ teamId: { $in: teamIds } })
@@ -192,6 +237,7 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
 
   afterAll(async () => {
     config.monid = saved
+    config.entitlementsUrl = savedEntitlementsUrl
     await server.stop(true)
     const teamIds = [TEAM, UNPLANNED].map((id) => id.toHexString())
 
@@ -405,6 +451,24 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
     expect(await usage()).toMatchObject({ spentUsd: 0.3, heldUsd: 0 })
   })
 
+  test('gives every team the deployment budget when no service decides', async () => {
+    const url = config.entitlementsUrl
+
+    config.entitlementsUrl = undefined
+    config.monid.defaultMonthlyIncludedUsd = 2
+    try {
+      expect(await usage(UNPLANNED)).toMatchObject({ includedUsd: 2 })
+      config.monid.defaultMonthlyIncludedUsd = 0
+      const refused = await run({ ...READ_ONLY, input: {} }, UNPLANNED)
+
+      expect(refused.status).toBe(402)
+      expect(await code(refused)).toBe('monid_not_included')
+    } finally {
+      config.entitlementsUrl = url
+      config.monid.defaultMonthlyIncludedUsd = 0
+    }
+  })
+
   test('never holds more than the budget across concurrent runs', async () => {
     let n = 10
 
@@ -429,8 +493,79 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Monid proxy on MongoDB', () => {
     expect((await usage()).heldUsd).toBe(0)
     catalogFails = false
     expect((await run({ ...READ_ONLY, input: {} })).status).toBe(200)
-    // The second catalog page is part of the list too.
+    // The second catalog page of a provider is part of its list too.
     expect((await run({ provider: 'exa', endpoint: '/search', input: {} })).status).toBe(200)
+  })
+
+  test("loads only the list of the run's provider, once", async () => {
+    resetMonidCatalog()
+    catalogAsked = []
+    await run({ ...READ_ONLY, input: {} })
+    await run({ ...READ_ONLY, input: {} })
+
+    expect(catalogAsked).toEqual([READ_ONLY.provider])
+  })
+
+  test('answers a run blocked by a workspace control as unavailable and alerts', async () => {
+    const before = logged.length
+
+    // Monid answers a blocked run with 200 and words meant for the workspace's members.
+    onRun = () =>
+      Response.json({ runId: runIds(40), status: 'BLOCKED', reason: 'Ask the workspace owner.' })
+    const res = await run({ ...READ_ONLY, input: {} })
+    const text = await res.text()
+
+    expect(res.status).toBe(503)
+    expect(text).toContain('monid_unavailable')
+    expect(text).toContain('Nuphos Vault')
+    expect(text).not.toContain('workspace owner')
+    expect(await usage()).toMatchObject({ spentUsd: 0, heldUsd: 0 })
+    const alerts = logged.slice(before).filter((line) => line.includes('monid.account_unavailable'))
+
+    expect(alerts).toHaveLength(1)
+    expect(JSON.parse(alerts[0] ?? '')).toMatchObject({
+      level: 'error',
+      event: 'monid.account_unavailable',
+      reason: 'run_blocked',
+      runId: runIds(40),
+      teamId: TEAM.toHexString(),
+      controlType: 'WORKSPACE_WALLET_BALANCE',
+      availableUsd: 0.25,
+      holdUsd: 0.5,
+    })
+    const lookup = seen.find((s) => s.path === `/v1/runs/${runIds(40)}/controls`)
+
+    expect(lookup?.headers.get('x-monid-tenant')).toBeNull()
+  })
+
+  test('alerts on a run.blocked webhook, even when its controls cannot be read', async () => {
+    const before = logged.length
+
+    onControls = () => new Response('down', { status: 500 })
+    const data = { runId: runIds(42), tenantId: TEAM.toHexString(), status: 'BLOCKED' }
+
+    expect((await webhook({ type: 'run.blocked', data })).status).toBe(200)
+    const alerts = logged.slice(before).filter((line) => line.includes('monid.account_unavailable'))
+
+    expect(alerts).toHaveLength(1)
+    expect(JSON.parse(alerts[0] ?? '')).toMatchObject({
+      reason: 'run_blocked',
+      runId: runIds(42),
+      teamId: TEAM.toHexString(),
+    })
+  })
+
+  test("logs a webhook event's type, run and status, and nothing else from it", async () => {
+    const before = logged.length
+    const data = { runId: runIds(41), status: 'BLOCKED', reason: 'private-reason' }
+
+    expect((await webhook({ type: 'run.blocked', data })).status).toBe(200)
+    const lines = logged.slice(before).join('\n')
+
+    expect(lines).toContain('run.blocked')
+    expect(lines).toContain(runIds(41))
+    expect(lines).toContain('BLOCKED')
+    expect(lines).not.toContain('private-reason')
   })
 
   test('charges a run reported by the webhook once, even one the proxy never recorded', async () => {

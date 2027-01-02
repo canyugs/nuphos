@@ -18,7 +18,8 @@ never in the repository.
 - Android Studio or Android SDK command-line tools.
 - JDK 21 to run Gradle.
 - Android SDK platform 37 and platform-tools. Accept the SDK licenses first.
-- Android 14 (API 34) or later on a device or emulator.
+- Android 10 (API 29) or later on a device or emulator. The device tests expect
+  Android 14 (API 34), as CI runs them.
 - Go, at the version in `rtcview/go.mod`, and the Android NDK (the newest under the SDK, or `ANDROID_NDK_HOME`).
   The build binds the desktop's WebRTC viewer in `rtcview` with gomobile; `cd rtcview && go test ./...` tests it.
 - Python 3.10 or later for the optional live-test runner.
@@ -50,8 +51,10 @@ Play app signing and CI upload keys remain separate from this development key.
 
 The app follows the system language, using the eight languages Desktop ships
 (`zh-rTW`, `zh-rCN`, `ja`, `ko`, `th`, `in` for Indonesian, `es`, `fr`) with English as
-the fallback. Android 13 and later list them in the app's language setting; there
-is no in-app picker.
+the fallback. On Android 13 and later they are also listed in the app's
+language setting, and people can pick one on the welcome screen or in Account →
+Language; both set that same setting. Older Android has no per-app language, so
+those controls are hidden.
 
 Put user-facing text in `res/values/strings_<area>.xml` and read it with
 `stringResource` in Compose. Code outside Compose, such as a store's error
@@ -191,6 +194,11 @@ recreation, checks current-account membership and conversation access, then
 switches to the authorized workspace. It never submits a message or approves a
 computer permission from a link. Invalid links are ignored. Inaccessible destinations show
 a generic unavailable/access-denied state without displaying another account's data.
+
+A Board link, `https://nuphos.ai/teams/{teamId}/boards/{boardId}`, opens that Board
+when it is tapped in a chat or handed over by the website as `nuphos://open`. Its
+query and fragment are ignored. The app does not claim Board addresses from other
+apps.
 
 The website verification endpoint is maintained by `zeabur/nuphos-landingpage`.
 Its approved certificate list must match the actual installed APK signer; the

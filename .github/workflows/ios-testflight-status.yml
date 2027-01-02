@@ -1,10 +1,10 @@
 name: iOS TestFlight status
 
 # Read-only: lists the newest iOS builds on App Store Connect with their
-# processing and Beta App Review state, and the newest uploads with Apple's
-# errors, so a release can be checked without a
-# signed-in Mac. It changes nothing on App Store Connect. The table goes to the
-# run summary and to the log, which the API can read.
+# processing and Beta App Review state, the newest uploads with Apple's
+# errors, and the entitlements of the newest builds, so a release can be
+# checked without a signed-in Mac. It changes nothing on App Store Connect.
+# The tables go to the run summary and to the log, which the API can read.
 
 on:
   workflow_dispatch:
@@ -66,5 +66,19 @@ jobs:
               .data[].attributes
               | "| \(.cfBundleShortVersionString) | \(.cfBundleVersion) | \(.uploadedDate // .createdDate) | \(.state | tojson) |"
             '
+            echo
+            echo 'Entitlements of the 3 newest builds, as Apple processed them (after the export signed them again):'
+            echo
+            echo '| Build | Bundle | CarPlay | Entitlements |'
+            echo '| --- | --- | --- | --- |'
+            jq -r '.data[:3][] | "\(.id) \(.attributes.version)"' "$RUNNER_TEMP/builds.json" | while read -r ID NUMBER; do
+              "$RUNNER_TEMP/asc" build-bundles list --build-id "$ID" --output json < /dev/null | jq -r --arg build "$NUMBER" '
+                .data[].attributes
+                | .bundleId as $bundle
+                | [(.entitlements // {})[] | objects | keys[]] | unique
+                | (if length == 0 then "unknown" elif any(test("carplay")) then "yes" else "no" end) as $carplay
+                | "| \($build) | \($bundle) | \($carplay) | \(join(", ")) |"
+              '
+            done
           } | tee -a "$GITHUB_STEP_SUMMARY"
           rm -f "$KEY_PATH"

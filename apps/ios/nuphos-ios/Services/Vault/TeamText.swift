@@ -6,7 +6,13 @@ import Foundation
 nonisolated struct TeamText {
     /// Starts a text that stands for one that did not open. Invisible, and never sent anywhere.
     static let unreadable = "\u{2063}\u{2063}"
+    /// `text` as it came, without `unreadable`: only what this device could not open starts with it.
+    static func unmarked(_ text: String) -> String { text.replacingOccurrences(of: unreadable, with: "", options: .literal) }
     static let mark = "e2e1."
+    /// Starts a title or a Bot's name. They are sealed for one place, not for their conversation, so one opens
+    /// wherever it is quoted: a list, a card, a mention.
+    static let named = "sealed-for:\(name):"
+    private static let name = "name"
 
     let teamId: String
     let keys: [Int: Data]
@@ -16,14 +22,34 @@ nonisolated struct TeamText {
 
     private struct NoKey: Error {}
 
-    /// The field that holds a part's own words, by its type.
-    private static let words = [
-        "text": "text", "reasoning": "text", "memory-ingest": "text", "turn-interrupted": "message", "local-file": "path",
+    /// What of a message leaves, besides its parts: the server keeps the rest itself.
+    private static let message: Set = ["id", "role", "turnOrigin", "turnKind"]
+    /// What of a part leaves, by its type. Of one that is not here only the type leaves, which the server refuses.
+    private static let parts: [String: Set<String>] = [
+        "text": ["type", "text", "messageId", "phase"],
+        "reasoning": ["type", "text", "startedAt", "completedAt"],
+        "step-start": ["type"],
+        "turn-interrupted": ["type", "id", "reason", "cause", "createdAt", "message"],
+        "local-file": ["type", "path"],
+        "memory-ingest": ["type", "id", "sessionId", "kind", "createdAt", "text"],
+        "data-steering": ["type", "data"],
+        "tool": [
+            "type", "toolCallId", "toolName", "state", "startedAt", "completedAt", "parentToolUseId", "subagent",
+            "input", "output", "errorText", "approval",
+        ],
     ]
+    private static let approval: Set = ["id", "signature", "approved", "source"]
+    private static let steer: Set = ["id", "text", "upload"]
+    /// The fields that hold a part's own words.
+    private static let words = ["text", "message", "path"]
     /// What a tool's answer says about its shape rather than in words.
     private static let shape: Set = ["type:text", "type:content", "type:diff", "ai.nuphos/toolPresentation:runtime"]
+    /// The chat or Task a call is about, which the server checks the call against.
+    private static let targets: Set = ["channelId", "threadId"]
+    /// How Codex and Antigravity name the MCP tool a call runs, around its arguments.
+    private static let wrapped = [["arguments", "server", "tool"], ["Arguments", "ServerName", "ToolName"]]
     /// Lists whose rows are conversations.
-    private static let rows: Set = ["conversations", "parents", "children", "agents"]
+    private static let rows: Set = ["conversations", "parents", "children", "agents", "chats"]
 
     private func place(_ sessionId: String, _ key: String?) -> TeamEnvelope.Place {
         key == "title"
@@ -32,32 +58,66 @@ nonisolated struct TeamText {
     }
 
     func seal(_ text: String, in sessionId: String, key: String? = nil) throws -> String {
-        guard let newest = keys.max(by: { $0.key < $1.key }) else { throw NoKey() }
-        return try TeamEnvelope.seal(text, version: newest.key, at: place(sessionId, key), with: newest.value)
+        try seal(text, at: place(sessionId, key))
     }
 
-    /// A message as a turn or a transcript sends it, with the words of its parts sealed.
+    private func seal(_ text: String, at place: TeamEnvelope.Place) throws -> String {
+        guard let newest = keys.max(by: { $0.key < $1.key }) else { throw NoKey() }
+        return try TeamEnvelope.seal(text, version: newest.key, at: place, with: newest.value)
+    }
+
+    /// Settings for one of a computer's agents, as the one call only that computer opens, once
+    /// (`apps/desktop/electron/vault/device-settings.ts`).
+    func sealSettings(_ value: [String: Any], for deviceId: String, _ request: String, agent: String) throws -> String {
+        let call: [String: Any] = [
+            "id": UUID().uuidString, "sentAt": Int(Date.now.timeIntervalSince1970 * 1000), "device": deviceId, "tool": request,
+            "args": ["agent": agent, "value": value],
+        ]
+        let json = try JSONSerialization.data(withJSONObject: call, options: .withoutEscapingSlashes)
+        return try seal(
+            String(decoding: json, as: UTF8.self), at: .init(teamId: teamId, kind: "message", recordId: deviceId, field: "call"))
+    }
+
+    func sealName(_ name: String) throws -> String { try Self.named + seal(name, in: Self.name) }
+
+    /// A message as a turn or a transcript sends it: what the server reads of it, with the words of its parts sealed.
     func sealMessage(_ message: Any, in sessionId: String) throws -> Any {
-        guard var sealed = message as? [String: Any], let parts = sealed["parts"] as? [Any] else { return message }
-        sealed["parts"] = try parts.map { part in try (part as? [String: Any]).map { try sealPart($0, in: sessionId) } ?? part }
+        guard let given = message as? [String: Any], let parts = given["parts"] as? [Any] else { return message }
+        var sealed = Self.only(Self.message, of: given)
+        if let metadata = given["metadata"] as? [String: Any] {
+            var kept = Self.only(["turnOrigin", "turnKind"], of: metadata)
+            kept["mentions"] = (metadata["mentions"] as? [Any])?.map { Self.only(["id"], of: $0) }
+            sealed["metadata"] = kept
+        }
+        sealed["parts"] = try parts.compactMap { part in
+            guard let part = part as? [String: Any], let type = part["type"] as? String else { return part }
+            // Which sources and memories a reply drew on is the server's to say.
+            return type.hasPrefix("source-") || type == "memory-provenance" ? nil : try sealPart(part, type, in: sessionId)
+        }
         return sealed
     }
 
-    private func sealPart(_ sent: [String: Any], in sessionId: String) throws -> [String: Any] {
-        var part = sent
-        // What a memory says is left out: the server keeps that itself.
-        part["memories"] = nil
-        part["labels"] = nil
-        let type = part["type"] as? String ?? ""
-        if let field = Self.words[type], let words = part[field] as? String {
-            part[field] = try seal(words, in: sessionId)
-        } else if type == "data-steering", var data = part["data"] as? [String: Any], let words = data["text"] as? String {
-            data["text"] = try seal(words, in: sessionId)
-            part["data"] = data
-        } else {
-            for key in ["output", "errorText"] { part[key] = try part[key].map { try sealAnswer($0, in: sessionId) } }
+    private static func only(_ fields: Set<String>, of value: Any) -> [String: Any] {
+        (value as? [String: Any] ?? [:]).filter { fields.contains($0.key) }
+    }
+
+    private func sealPart(_ sent: [String: Any], _ type: String, in sessionId: String) throws -> [String: Any] {
+        let isTool = type.hasPrefix("tool-") || type == "dynamic-tool"
+        var part = Self.only(Self.parts[isTool ? "tool" : type] ?? ["type"], of: sent)
+        for key in Self.words { part[key] = try part[key].map { try sealWords($0, in: sessionId) } }
+        part["data"] = try part["data"].map { data in
+            var data = Self.only(Self.steer, of: data)
+            data["text"] = try data["text"].map { try sealWords($0, in: sessionId) }
+            return data
         }
+        part["approval"] = part["approval"].map { Self.only(Self.approval, of: $0) }
+        part["input"] = try part["input"].map { try sealInput($0, in: sessionId) }
+        for key in ["output", "errorText"] { part[key] = try part[key].map { try sealAnswer($0, in: sessionId) } }
         return part
+    }
+
+    private func sealWords(_ value: Any, in sessionId: String) throws -> Any {
+        try (value as? String).map { try seal($0, in: sessionId) } ?? value
     }
 
     /// What a tool answered with every text in it sealed; its shape, numbers and flags stay.
@@ -67,13 +127,39 @@ nonisolated struct TeamText {
         }
         if let list = value as? [Any] { return try list.map { try sealAnswer($0, in: sessionId) } }
         guard var object = value as? [String: Any] else { return value }
+        guard object.keys.allSatisfy(Self.isFieldName) else {
+            let json = try JSONSerialization.data(withJSONObject: object, options: .withoutEscapingSlashes)
+            return try seal(String(decoding: json, as: UTF8.self), in: sessionId, key: key)
+        }
         for (key, one) in object { object[key] = try sealAnswer(one, in: sessionId, key: key) }
         return object
     }
 
-    /// Every sealed string in `value` opened; a list's rows open as the conversation each one names.
-    func open(_ value: Any, in sessionId: String) -> Any {
-        guard var object = value as? [String: Any] else { return openAll(value, in: sessionId) }
+    /// What a tool was given, sealed as its answer is; the ids and names the server needs stay.
+    private func sealInput(_ value: Any, in sessionId: String) throws -> Any {
+        let sealed = try sealAnswer(value, in: sessionId)
+        guard let fields = value as? [String: Any], var input = sealed as? [String: Any] else { return sealed }
+        let call = Self.wrapped.first { fields[$0[0]] != nil } ?? []
+        for (key, one) in fields {
+            if key == call.first {
+                input[key] = try sealInput(one, in: sessionId)
+            } else if Self.targets.contains(key) || call.contains(key), let id = one as? String, Self.isFieldName(id) {
+                input[key] = id
+            }
+        }
+        return input
+    }
+
+    /// Anything else as a key is text, such as a question an answer is kept under.
+    private static func isFieldName(_ key: String) -> Bool {
+        let name = key.utf8.dropFirst(key.hasPrefix("ai.nuphos/") ? 10 : 0)
+        return (1...64).contains(name.count) && name.allSatisfy { isWord($0) || $0 == UInt8(ascii: "$") }
+    }
+
+    /// Every sealed string in `value` opened; a list's rows open as the conversation each one names. Without a
+    /// conversation only titles and names open, and the rest stays as it is.
+    func open(_ value: Any, in sessionId: String?) -> Any {
+        guard sessionId != nil, var object = value as? [String: Any] else { return openAll(value, in: sessionId) }
         for (key, one) in object {
             if Self.rows.contains(key), let rows = one as? [Any] {
                 object[key] = rows.map { openAll($0, in: ($0 as? [String: Any])?["sessionId"] as? String ?? sessionId) }
@@ -84,7 +170,7 @@ nonisolated struct TeamText {
         return object
     }
 
-    private func openAll(_ value: Any, in sessionId: String, key: String? = nil) -> Any {
+    private func openAll(_ value: Any, in sessionId: String?, key: String? = nil) -> Any {
         if let text = value as? String { return text.contains(Self.mark) ? openRuns(text, in: sessionId, key: key) : text }
         if let list = value as? [Any] { return list.map { openAll($0, in: sessionId) } }
         guard var object = value as? [String: Any] else { return value }
@@ -93,7 +179,7 @@ nonisolated struct TeamText {
     }
 
     /// Envelopes come back to back, as a computer streams a reply, and anywhere in a string.
-    private func openRuns(_ text: String, in sessionId: String, key: String?) -> String {
+    private func openRuns(_ text: String, in sessionId: String?, key: String?) -> String {
         let bytes = Array(text.utf8)
         var out: [UInt8] = []
         var copied = 0
@@ -109,9 +195,10 @@ nonisolated struct TeamText {
                 }
             }
             guard !run.isEmpty else { from = mark + Self.mark.utf8.count; continue }
+            guard let id = chat?.id ?? sessionId, sessionId != nil || id == Self.name else { from = end; continue }
             let start = chat?.start ?? mark
             out += bytes[copied..<start]
-            let opened = openRun(run, at: chat.map { place($0.id, nil) } ?? place(sessionId, key))
+            let opened = openRun(run, at: place(id, chat == nil ? key : nil))
             // A chat's post inside other text is fenced there, in a JSON string, so its words can leave neither.
             let fenced = chat != nil && !(start == 0 && end == bytes.count)
             out += (fenced ? Self.escaped(opened) : opened).utf8
@@ -124,12 +211,12 @@ nonisolated struct TeamText {
 
     private func openRun(_ run: [String], at place: TeamEnvelope.Place) -> String {
         do {
-            return try run.map { one in
+            return try Self.unmarked(run.map { one in
                 try TeamEnvelope.open(one, at: place) { version in
                     guard let key = keys[version] else { throw NoKey() }
                     return key
                 }
-            }.joined()
+            }.joined())
         } catch is NoKey {
             return Self.unreadable + noKey
         } catch {

@@ -15,6 +15,7 @@ mod secret;
 mod service;
 mod shared;
 mod step_up;
+mod team_proof;
 #[cfg(test)]
 mod tls;
 mod transcript;
@@ -143,6 +144,11 @@ enum Command {
         /// runs need neither.
         #[arg(long, value_name = "TOKEN")]
         join: Option<String>,
+        /// Let this computer's owner add a Custom ACP to it from another of their devices, or
+        /// stop letting them, then exit. A Custom ACP is a program of their choice that runs
+        /// here as this user, with this user's files and sign-ins.
+        #[arg(long, value_name = "on|off", conflicts_with = "join")]
+        allow_custom_acp: Option<Switch>,
     },
     /// Sign in, from Nuphos Desktop's sign-in when there is one, else through the browser,
     /// or with a code approved on another device when there is no browser here.
@@ -178,6 +184,12 @@ enum Command {
     },
     /// Install the newest release over this binary.
     Update,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -227,6 +239,13 @@ enum VaultCommand {
         #[arg(long)]
         user: String,
     },
+    /// On a computer added from Desktop: print the fingerprint to compare when approving it. Run it
+    /// on the computer itself or over your own SSH.
+    Fingerprint {
+        /// Whose vault the computer was added to (default: the computer's owner).
+        #[arg(long)]
+        user: Option<String>,
+    },
     /// The team key of an end-to-end encrypted team, held by your enrolled devices.
     Team {
         #[command(subcommand)]
@@ -238,14 +257,20 @@ enum VaultCommand {
 enum TeamKeyCommand {
     /// Who holds the team key, whether this device does, and whether it is backed up.
     Status,
-    /// Ask for the team key on this device; an administrator approves it.
+    /// Ask for the team key on this device, and show the code an administrator approves it with.
     Join,
-    /// As an administrator, give a pending device the team key, after checking its fingerprint.
+    /// As an administrator, give a pending device the team key, with the code it shows.
     Approve {
         recipient: String,
-        /// Skip the fingerprint confirmation.
+        /// The code; without it, the command asks.
+        code: Option<String>,
+    },
+    /// On a computer added from Desktop: show the code an administrator approves it with. Run it
+    /// on the computer itself or over your own SSH. --team takes the team's id.
+    Code {
+        /// Whose vault the computer was added to (default: the computer's owner).
         #[arg(long)]
-        yes: bool,
+        user: Option<String>,
     },
     /// On a computer: print the team key's versions as JSON, read with its device credential
     /// (`nuphos agent` runs it for an encrypted team's turns).
@@ -324,7 +349,11 @@ async fn run(args: Args) -> Result<i32> {
         }
         Some(Command::Update) => return update::update().await,
         Some(Command::Auth { command }) => return auth(command, args.json).await,
-        Some(Command::Agent { join }) => {
+        Some(Command::Agent { allow_custom_acp: Some(switch), .. }) => {
+            println!("{}", agent::allow_custom_acp(&agent::agent_home()?, matches!(switch, Switch::On))?);
+            return Ok(0);
+        }
+        Some(Command::Agent { join, .. }) => {
             let join = agent::join_token(join.as_deref())?;
             // A joined computer has its own credential; only the session needs signing in.
             if join.is_none() && !agent::joined() {
@@ -346,12 +375,19 @@ async fn run(args: Args) -> Result<i32> {
         }
         // A computer added to a vault from Desktop needs no sign-in of its own.
         Some(Command::Vault { command: VaultCommand::Keygen { user } }) => return vault::keygen(user).map(|_| 0),
+        Some(Command::Vault { command: VaultCommand::Fingerprint { user } }) => {
+            return vault::fingerprint_on_computer(user.clone()).map(|_| 0);
+        }
         Some(Command::Vault { command: VaultCommand::Get { name, computer: true, user } }) => {
             return vault::get_on_computer(name, user.clone()).await.map(|_| 0);
         }
         Some(Command::Vault { command: VaultCommand::Team { command: TeamKeyCommand::Keys } }) => {
             let team = args.team.as_deref().ok_or_else(|| anyhow::anyhow!("--team is required"))?;
             return vault::team_keys_on_computer(team).await.map(|_| 0);
+        }
+        Some(Command::Vault { command: VaultCommand::Team { command: TeamKeyCommand::Code { user } } }) => {
+            let team = args.team.as_deref().ok_or_else(|| anyhow::anyhow!("--team is required"))?;
+            return vault::team_code_on_computer(team, user.clone()).map(|_| 0);
         }
         Some(Command::Token { command }) => {
             let (api, _, _) = sign_in(false).await?;
@@ -411,15 +447,17 @@ async fn run(args: Args) -> Result<i32> {
             VaultCommand::RemoveDevice { device } => vault::remove_device(&ctx, &device).await,
             VaultCommand::Set { name } => vault::set(&ctx, &name).await,
             VaultCommand::Get { name, .. } => vault::get(&ctx, &name).await,
-            VaultCommand::Keygen { .. } => unreachable!("handled before sign-in"),
+            VaultCommand::Keygen { .. } | VaultCommand::Fingerprint { .. } => unreachable!("handled before sign-in"),
             VaultCommand::List => vault::list(&ctx).await,
             VaultCommand::Rm { name } => vault::remove(&ctx, &name).await,
             VaultCommand::Team { command: TeamKeyCommand::Status } => vault::team_status(&ctx).await,
             VaultCommand::Team { command: TeamKeyCommand::Join } => vault::team_join(&ctx).await,
-            VaultCommand::Team { command: TeamKeyCommand::Approve { recipient, yes } } => {
-                vault::team_approve(&ctx, &recipient, yes).await
+            VaultCommand::Team { command: TeamKeyCommand::Approve { recipient, code } } => {
+                vault::team_approve(&ctx, &recipient, code).await
             }
-            VaultCommand::Team { command: TeamKeyCommand::Keys } => unreachable!("handled before sign-in"),
+            VaultCommand::Team { command: TeamKeyCommand::Code { .. } | TeamKeyCommand::Keys } => {
+                unreachable!("handled before sign-in")
+            }
         }
         .map(|_| 0),
         Some(Command::Team { name, .. }) => cli::team(&mut ctx, name).await.map(|_| 0),
@@ -829,11 +867,11 @@ mod vault_args {
         assert!(
             matches!(args.command, Some(Command::Vault { command: VaultCommand::Set { name } }) if name == "token")
         );
-        let args = Args::try_parse_from(["nuphos", "vault", "team", "approve", "r-1", "--yes"]).unwrap();
+        let args = Args::try_parse_from(["nuphos", "vault", "team", "approve", "r-1", "2PRD-4PP1"]).unwrap();
         assert!(matches!(
             args.command,
-            Some(Command::Vault { command: VaultCommand::Team { command: TeamKeyCommand::Approve { recipient, yes: true } } })
-                if recipient == "r-1"
+            Some(Command::Vault { command: VaultCommand::Team { command: TeamKeyCommand::Approve { recipient, code: Some(code) } } })
+                if recipient == "r-1" && code == "2PRD-4PP1"
         ));
         let args = Args::try_parse_from(["nuphos", "vault", "team", "status"]).unwrap();
         assert!(matches!(args.command, Some(Command::Vault { command: VaultCommand::Team { .. } })));
@@ -851,11 +889,18 @@ mod vault_args {
         assert!(
             matches!(args.command, Some(Command::Vault { command: VaultCommand::Keygen { user } }) if user == "u1")
         );
+        let args = Args::try_parse_from(["nuphos", "vault", "fingerprint"]).unwrap();
+        assert!(matches!(args.command, Some(Command::Vault { command: VaultCommand::Fingerprint { user: None } })));
         let args = Args::try_parse_from(["nuphos", "vault", "team", "keys", "--team", "t1"]).unwrap();
         assert!(matches!(
             args.command,
             Some(Command::Vault { command: VaultCommand::Team { command: TeamKeyCommand::Keys } })
         ));
         assert_eq!(args.team.as_deref(), Some("t1"));
+        let args = Args::try_parse_from(["nuphos", "vault", "team", "code", "--team", "t1", "--user", "u1"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Command::Vault { command: VaultCommand::Team { command: TeamKeyCommand::Code { user: Some(u) } } }) if u == "u1"
+        ));
     }
 }

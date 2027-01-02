@@ -28,6 +28,8 @@ struct VaultItemView: View {
                         .foregroundStyle(Theme.heading)
                     Button(revealed ? "Hide" : "Reveal") { revealed.toggle() }
                     Button("Copy") { copy(read.value) }
+                } else if let refusal = store.refusal(name) {
+                    Text(refusal).foregroundStyle(Theme.body)
                 } else if let error {
                     if !error.isEmpty { Text(error).foregroundStyle(.red) }
                     Button("Try again") { Task { await open() } }
@@ -58,7 +60,8 @@ struct VaultItemView: View {
                 ToolbarItem(placement: .primaryAction) { Button("Edit") { editing = true } }
             }
         }
-        .task { await open() }
+        // Opens by itself once the list says another device shared it with this phone.
+        .task(id: store.refusal(name)) { await open() }
         .onChange(of: scenePhase) { _, phase in
             // Face ID makes the scene inactive while it asks, so only the background closes the item.
             if phase == .background { read = nil; revealed = false; if !editing { dismiss() } }
@@ -88,6 +91,7 @@ struct VaultItemView: View {
 
     private func open() async {
         error = nil
+        guard store.refusal(name) == nil else { return }
         do { read = try await store.read(name) } catch VaultDeviceKey.Failure.cancelled { error = "" } catch { self.error = error.localizedDescription }
     }
 
@@ -131,12 +135,18 @@ struct VaultItemEditor: View {
                     }
                     .listRowBackground(Theme.surface)
                 }
-                Section("Value") {
+                Section {
                     TextEditor(text: $value)
                         .font(.system(size: 15, design: .monospaced))
                         .frame(minHeight: 160)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                } header: {
+                    Text("Value")
+                } footer: {
+                    if name == nil, !store.leftOut.isEmpty {
+                        Text("This item won’t be shared with \(store.leftOut.map(\.name).joined(separator: ", ")). To include a device, approve it before you save. This app can’t add one later.")
+                    }
                 }
                 .listRowBackground(Theme.surface)
                 if let error {

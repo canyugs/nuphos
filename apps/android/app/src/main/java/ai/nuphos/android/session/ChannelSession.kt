@@ -48,6 +48,8 @@ class ChannelSession(
 ) {
     interface Transport : OpenQuestions.Source {
         suspend fun detail(tail: Int): AgentConversationDetail
+        /** The messages before the index [before], as many as one read gives, with the index of the first. */
+        suspend fun before(before: Int): AgentConversationDetail = throw UnsupportedOperationException()
         suspend fun agents(): List<ChannelAgent>
         suspend fun attachment(groupId: String): TransferDownloadGroup
         /** Uploads a post's files to the transfer store and returns their group. */
@@ -73,6 +75,7 @@ class ChannelSession(
 
     class Api(private val token: String, private val teamId: String, private val channelId: String) : Transport {
         override suspend fun detail(tail: Int) = NuphosApi.conversationDetail(token, teamId, channelId, tail, runtimeState = false)
+        override suspend fun before(before: Int) = NuphosApi.messagesBefore(token, teamId, channelId, before, MAX_TAIL)
         override suspend fun agents() = NuphosApi.channelAgents(token, teamId, channelId)
         override suspend fun attachment(groupId: String) = NuphosApi.channelAttachment(token, teamId, channelId, groupId)
         private val transfers = AttachmentTransfers()
@@ -420,7 +423,13 @@ class ChannelSession(
                     changed = stamp(read) != revision
                 }
                 if (changed) {
-                    val detail = transport.detail(TAIL)
+                    var size: Int
+                    var detail: AgentConversationDetail
+                    // A jump that reached further back while this read ran: the shorter read would drop what it found.
+                    do {
+                        size = tail
+                        detail = transport.detail(size)
+                    } while (size < tail)
                     val present = listed.await()
                     // The chat list reads a chat too: a read older than the one shown is dropped, however late it lands.
                     if (ticket > lastApplied) {
@@ -441,6 +450,38 @@ class ChannelSession(
         } finally {
             reads++
         }
+    }
+
+    /** How many of the newest messages a read asks for: more once a jump went further back. */
+    private var tail = TAIL
+    /** The server holds messages older than the ones read. */
+    private var hasEarlier = false
+
+    /**
+     * Reads the chat again for a post not among the ones read, then further back. One that is gone or cannot be read
+     * leaves the chat as it was.
+     */
+    suspend fun loadBack(postId: String) {
+        fun found() = stored.any { it.id == postId }
+        if (!found()) refresh(force = true)
+        if (found() || !hasEarlier) return
+        tail = MAX_TAIL
+        refresh(force = true)
+        if (!found()) tail = TAIL
+    }
+
+    fun search() = ChannelSearch(transport::before)
+
+    /** Posts a search found before the ones read stay above them, until a read no longer reaches them. */
+    private var showsOlder = false
+
+    /** Puts [older], posts up to or into the ones read, above them, so the chat can go to one. */
+    fun showOlder(older: List<ChannelPost>) {
+        val read = stored.mapTo(HashSet()) { it.id }
+        val missing = older.takeWhile { it.id !in read }
+        if (missing.isEmpty()) return
+        stored = missing + stored
+        showsOlder = true
     }
 
     /**
@@ -589,7 +630,11 @@ class ChannelSession(
     }
 
     private fun apply(detail: AgentConversationDetail, listed: List<ChannelAgent>, fresh: Boolean = true) {
-        stored = detail.messages.mapNotNull(ChannelPost::from)
+        val read = detail.messages.mapNotNull(ChannelPost::from)
+        val older = if (showsOlder) stored.takeWhile { it.id != read.firstOrNull()?.id }.takeIf { it.size < stored.size }.orEmpty() else emptyList()
+        showsOlder = older.isNotEmpty()
+        stored = older + read
+        hasEarlier = (detail.messagesFirstIndex ?: 0) > 0
         sending = ChannelPost.stillSending(stored, sending)
         sendingAttachments = sendingAttachments.filterKeys { id -> sending.any { it.id == id } }
         sendingProgress = sendingProgress.filterKeys { id -> sending.any { it.id == id } }
@@ -631,6 +676,8 @@ class ChannelSession(
                 ?: "Check your connection and try again."
         }
         const val TAIL = 200
+        /** The most messages the server gives in one read. */
+        const val MAX_TAIL = 1_000
         const val POLL_MS = 4_000L
     }
 }

@@ -18,9 +18,7 @@ async function openBotDetails(app: Page) {
   // A click before the chat has measured its width does not open them, so click until it has.
   await expect(async () => {
     if ((await details.getAttribute('aria-expanded')) !== 'true') await details.click()
-    await expect(app.getByRole('button', { name: t('Change avatar') })).toBeVisible({
-      timeout: 1000,
-    })
+    await expect(app.getByRole('button', { name: t('Edit Bot') })).toBeVisible({ timeout: 1000 })
   }).toPass()
 }
 
@@ -94,18 +92,23 @@ test('bot-dm', async ({ app, shot }) => {
 // docs: bots/share-a-bot, making a Bot public to the team.
 test('bot-public-toggle', async ({ app, shot }) => {
   await openBotDetails(app)
-  const details = app.getByRole('complementary', { name: t('Bot details') })
-  const toggle = details.getByRole('checkbox', { name: start('Public') })
+  await app.getByRole('button', { name: t('Edit Bot') }).click()
+  const dialog = app.getByRole('dialog', { name: t('Edit Bot') })
 
-  await toggle.check()
-  await toggle.scrollIntoViewIfNeeded()
-  await shot(details, { alone: true })
+  await dialog.getByRole('checkbox', { name: start('Public') }).check()
+  // Public's description can sit below the panel's fold, and check() scrolls
+  // only as far as the checkbox, so the panel is scrolled to its end to show all of it.
+  await dialog.getByRole('tabpanel').evaluate((panel) => {
+    panel.scrollTop = panel.scrollHeight
+  })
+  await shot(dialog, { alone: true })
 })
 
 // docs: tasks/start-a-task, a new Task with its first message typed in.
 test('task-new', async ({ app, shot }) => {
   await app.getByRole('tab', { name: start('Tasks') }).click()
-  await app.getByRole('button', { name: t('New task'), exact: true }).click()
+  await app.getByRole('button', { name: t('New'), exact: true }).click()
+  await app.getByRole('menuitem', { name: start('New task') }).click()
   const main = app.getByRole('main').filter({ has: app.getByRole('textbox', { name: 'Message' }) })
   const composer = main.getByRole('textbox', { name: 'Message' })
 

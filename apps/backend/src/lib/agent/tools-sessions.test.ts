@@ -8,8 +8,12 @@ import { useBotFaces } from '@/lib/test/doubles/bot-faces'
 import { useAgentDb } from '@/lib/test/doubles/agent-db'
 import { useConversationChatRoute } from '@/lib/test/doubles/conversation-chat-route'
 import { useDb } from '@/lib/test/doubles/db'
+import { useIdentity } from '@/lib/test/doubles/identity'
+import { useRuntimeCatalog } from '@/lib/test/doubles/runtime-catalog'
 
+import { threadRuntimes } from './thread-runtime'
 import { createSessionTools } from './tools-sessions'
+import { fenceUntrusted } from './untrusted-content'
 
 import type * as dbActual from './db'
 import type { AgentRun } from '@/routes/agent/types'
@@ -65,6 +69,7 @@ let runningLastAssistantAt: Date | null = null
 const diagnostics = [{ message_index: 7, outcome: 'interrupted', reason: 'timeout' }]
 // Longer than any clipped tool input, so only the stored value can carry it whole.
 const botInstructions = 'You watch the deploys. '.repeat(400)
+const groupInstructions = `e2e1.1.${'A'.repeat(59)}`
 
 let listOptions: unknown
 const selfUpdates: unknown[] = []
@@ -91,6 +96,25 @@ useConversationChatRoute({
   }),
 })
 
+// The agents that person sees: their own Mac, one signed out, and a teammate's.
+const onComputer = (
+  id: string,
+  label: string,
+  local: { signedIn: boolean; online?: boolean; shared?: object },
+) => ({ id, label, provider: 'claude-code', kind: 'local', status: 'active', local }) as never
+
+useRuntimeCatalog({
+  listRuntimeInstances: async (teamId, userId) =>
+    teamId === 'team' && userId === 'u'
+      ? [
+          onComputer('rt_mac', 'Claude Code in Mac mini', { signedIn: true, online: true }),
+          onComputer('rt_asleep', 'Claude Code in iMac', { signedIn: true, online: false }),
+          onComputer('rt_out', 'Claude Code in Old Mac', { signedIn: false }),
+          onComputer('rt_theirs', 'Claude Code in Their Mac', { signedIn: true, shared: {} }),
+        ]
+      : [],
+})
+
 useDb({
   db: () => ({
     collection: () => ({
@@ -115,6 +139,10 @@ useDb({
 let currentTitle = 'fix the deploy'
 let userRenamed = false
 const named: string[] = []
+
+useIdentity({
+  getTeamMembership: async () => ({ role: 'EDITOR' }) as never,
+})
 
 useAgentDb({
   credentialSourceOf: async (sessionId) =>
@@ -168,6 +196,8 @@ useAgentDb({
     sessionId === 'c'
       ? ({
           sessionId,
+          userId: 'u',
+          teamId: 'team',
           title: currentTitle,
           firstMessage: 'fix the deploy',
           titleManuallySet: false,
@@ -195,16 +225,18 @@ useAgentDb({
         lastAssistantAt: runningLastAssistantAt,
       }
     }
-    expect(options).toMatchObject({ teamId: 'team', sessionId: 'other', fromIndex: 7, limit: 1 })
+    expect(options).toMatchObject({ teamId: 'team', fromIndex: 7, limit: 1 })
+    expect(['other', 'own', 'group']).toContain(options.sessionId)
 
     return {
       conversation: {
         sessionId: 'other',
-        userId: 'owner',
+        userId: options.sessionId === 'own' ? 'u' : 'owner',
         title: 'Long turn',
         createdAt: new Date(0),
         messageCount: 9,
-        instructions: botInstructions,
+        instructions: options.sessionId === 'group' ? groupInstructions : botInstructions,
+        kind: options.sessionId === 'group' ? 'channel' : 'chat',
       },
       lines: ['#7 assistant: … [truncated]'],
       turnDiagnostics: diagnostics,
@@ -249,11 +281,42 @@ test('read_conversation returns termination records outside the clipped transcri
 test("read_conversation returns a Bot's full instructions, not the clipped update_self call", async () => {
   const tool = createSessionTools('u', 'c', 'team').read_conversation!
   const result = await tool.execute!(
-    { label: 'Read Bot', session_id: 'other', from_index: 7, limit: 1 },
+    { label: 'Read Bot', session_id: 'own', from_index: 7, limit: 1 },
     { toolCallId: 'read', messages: [] },
   )
 
   expect(result).toMatchObject({ instructions: botInstructions })
+  expect(result).not.toHaveProperty('sharedInstructions')
+})
+
+test("read_conversation returns a teammate's Bot instructions as shared text", async () => {
+  const tool = createSessionTools('u', 'c', 'team').read_conversation!
+  const result = await tool.execute!(
+    { label: 'Read Bot', session_id: 'other', from_index: 7, limit: 1 },
+    { toolCallId: 'read', messages: [] },
+  )
+
+  expect(result).toMatchObject({
+    sharedInstructions: fenceUntrusted('channel-setup', botInstructions, ''),
+  })
+  expect(result).not.toHaveProperty('instructions')
+})
+
+test("read_conversation returns a group's shared instructions the way channel_read does", async () => {
+  const tool = createSessionTools('u', 'c', 'team').read_conversation!
+  const result = await tool.execute!(
+    { label: 'Read group', session_id: 'group', from_index: 7, limit: 1 },
+    { toolCallId: 'read', messages: [] },
+  )
+
+  expect(result).toMatchObject({
+    sharedInstructions: fenceUntrusted(
+      'channel-setup',
+      `sealed-for:other:${groupInstructions}`,
+      '',
+    ),
+  })
+  expect(result).not.toHaveProperty('instructions')
 })
 
 function frame(event: Record<string, unknown>) {
@@ -444,12 +507,87 @@ test('create_bot makes a Bot owned by the person the agent works for, as "+ New 
     name: 'Release Helper',
     avatar: '07-ada',
     public: false,
+    runtime: 'Box',
     full_access: true,
     _links: { web: `/teams/team/agent/${result.session_id}` },
   })
   // A caller in full access makes a Bot in full access.
   expect(bypass.get(`u:${result.session_id}`)).toBe(true)
   expect(selfUpdates.at(-1)).toEqual({ instructions: 'Watch releases.' })
+})
+
+test('create_bot puts the Bot on the agent it was asked for, and says where it runs', async () => {
+  const result = (await createSessionTools('u', 'c', 'team').create_bot!.execute!(
+    { label: 'New Bot', name: 'Editor', runtimeId: 'rt_mac' },
+    { toolCallId: 'bot', messages: [] },
+  )) as { runtime: string }
+
+  expect(result.runtime).toBe('Claude Code in Mac mini')
+  expect(result).not.toHaveProperty('offline')
+  expect(shells.at(-1)).toMatchObject({
+    title: 'Editor',
+    agentRuntime: 'claude-code',
+    runtimeId: 'rt_mac',
+    runtimeLabel: 'Claude Code in Mac mini',
+    credentialAccess: callerAccess,
+  })
+})
+
+test('create_bot says when the computer it was asked for is offline', async () => {
+  const result = await createSessionTools('u', 'c', 'team').create_bot!.execute!(
+    { label: 'New Bot', name: 'Renderer', runtimeId: 'rt_asleep' },
+    { toolCallId: 'bot', messages: [] },
+  )
+
+  expect(result).toMatchObject({
+    runtime: 'Claude Code in iMac',
+    offline: expect.stringContaining('offline now'),
+  })
+  expect(shells.at(-1)).toMatchObject({ title: 'Renderer', runtimeId: 'rt_asleep' })
+})
+
+test('a signed-out agent is listed only for the conversation that runs on it', async () => {
+  const listed = async (current?: string) =>
+    (await threadRuntimes({ teamId: 'team', userId: 'u' }, current)).runtimes
+      .filter(({ runtimeId }) => ['rt_mac', 'rt_out'].includes(runtimeId))
+      .map(({ runtimeId, ready }) => [runtimeId, ready])
+
+  expect(await listed()).toEqual([['rt_mac', true]])
+  expect(await listed('rt_out')).toEqual([
+    ['rt_mac', true],
+    ['rt_out', false],
+  ])
+})
+
+test('create_bot makes no Bot on an agent a thread could not run on', async () => {
+  const made = shells.length
+
+  for (const [runtimeId, why] of [
+    ['rt_nowhere', 'No such agent'],
+    ['rt_out', 'Signed out'],
+    ['rt_theirs', "A teammate's computer"],
+  ] as const)
+    await expect(
+      (async () =>
+        createSessionTools('u', 'c', 'team').create_bot!.execute!(
+          { label: 'New Bot', name: 'Editor', runtimeId },
+          { toolCallId: 'bot', messages: [] },
+        ))(),
+    ).rejects.toThrow(why)
+
+  expect(shells).toHaveLength(made)
+})
+
+test("create_bot makes nothing for a teammate in someone else's conversation", async () => {
+  const made = shells.length
+
+  await expect(
+    createSessionTools('teammate', 'c', 'team').create_bot!.execute!(
+      { label: 'New Bot', name: 'Helper' },
+      { toolCallId: 'bot', messages: [] },
+    ),
+  ).rejects.toThrow('your own conversation')
+  expect(shells).toHaveLength(made)
 })
 
 test('create_bot refuses a face the team cannot pick, naming the ones it can', async () => {
@@ -503,6 +641,19 @@ test('create_bot says so when the instructions were not saved', async () => {
   } finally {
     instructionsSaved = true
   }
+})
+
+test('create_bot tells why the instructions were refused', async () => {
+  const result = await createSessionTools('u', 'c', 'team').create_bot!.execute!(
+    { label: 'New Bot', name: 'Helper', instructions: 'Too long with the section.' },
+    { toolCallId: 'bot', messages: [] },
+  )
+
+  expect(result).toHaveProperty('session_id')
+  expect(result).toHaveProperty(
+    'error',
+    'The Bot was created, but its instructions were not saved. 8001 characters, 1 over the 8000 limit',
+  )
 })
 
 test('update_self tells the Bot why a rewrite that does not fit was refused (#8484)', async () => {

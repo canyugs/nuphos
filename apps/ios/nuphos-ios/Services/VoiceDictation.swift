@@ -12,10 +12,13 @@ final class VoiceDictation {
     enum Phase { case starting, recording, transcribing }
 
     enum Failure: LocalizedError {
-        case microphoneDenied
+        case microphoneDenied, callActive
 
         var errorDescription: String? {
-            "Allow microphone access for Nuphos in Settings to use voice input."
+            switch self {
+            case .microphoneDenied: "Allow microphone access for Nuphos in Settings to use voice input."
+            case .callActive: String(localized: "A voice call is already in progress.")
+            }
         }
     }
 
@@ -29,8 +32,16 @@ final class VoiceDictation {
     @ObservationIgnored private let file = FileManager.default.temporaryDirectory
         .appendingPathComponent("dictation-\(UUID().uuidString).m4a")
 
+    private static weak var recording: VoiceDictation?
+    static var isRecording: Bool { recording != nil }
+
     func start() async throws {
+        guard !LiveVoiceSession.deviceCallActive else { throw Failure.callActive }
         guard await AVAudioApplication.requestRecordPermission() else { throw Failure.microphoneDenied }
+        // Permission may have been granted while a call started on another scene.
+        guard !LiveVoiceSession.deviceCallActive else { throw Failure.callActive }
+        Self.recording = self
+        defer { if recorder == nil { stopRecording() } }
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .default)
@@ -80,6 +91,9 @@ final class VoiceDictation {
         meter?.cancel()
         recorder?.stop()
         recorder = nil
+        // The UI also cancels denied starts and completed transcriptions.
+        guard Self.recording === self else { return }
+        Self.recording = nil
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         #if !NUPHOS_SHARE_EXTENSION
@@ -105,12 +119,12 @@ enum Whisper {
         var needsSubscription = false
     }
 
-    /// The backend's refusal of the team, `subscription_required` or `voice_unavailable`,
-    /// which both its routes give; nil for any other answer.
+    /// The backend's refusal of the team, `subscription_required` or `voice_unavailable`, or of
+    /// the account, `ai_consent_required`, which both its routes give; nil for any other answer.
     static func refusal(_ data: Data) -> Failure? {
         let error = (try? JSONDecoder().decode(JSONValue.self, from: data))?["error"]
         let code = error?["code"]?.stringValue
-        guard code == "subscription_required" || code == "voice_unavailable" else { return nil }
+        guard code == "subscription_required" || code == "voice_unavailable" || code == "ai_consent_required" else { return nil }
         return Failure(errorDescription: error?["message"]?.stringValue, needsSubscription: code == "subscription_required")
     }
 
@@ -120,7 +134,7 @@ enum Whisper {
     static func checkAccess(token: String, teamId: String) async throws {
         var request = apiRequest(token: token, teamId: teamId, path: "voice-transcriptions/access")
         request.timeoutInterval = 5
-        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return }
+        guard let (data, _) = try? await TeamTextTransport.data(for: request) else { return }
         if let refusal = refusal(data) { throw refusal }
     }
 
@@ -128,7 +142,19 @@ enum Whisper {
         var request = URLRequest(url: NuphosAPI.baseURL(for: token).appending(path: "teams/\(teamId)/\(path)"))
         request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
         request.setValue("nuphos-ios/\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0")", forHTTPHeaderField: "x-atlas-client")
+        request.setValue(AccountAPI.aiConsentVersion, forHTTPHeaderField: "x-nuphos-ai-consent-version")
         return request
+    }
+
+    /// Whisper writes Mandarin in Simplified characters: converted to Traditional when the first
+    /// Chinese language the app or the system lists is Traditional, or, with none listed, in a
+    /// Traditional region.
+    static func chineseScript(_ text: String, preferred: [String] = Locale.preferredLanguages,
+                              region: String? = Locale.current.region?.identifier) -> String {
+        let chinese = preferred.map { Locale.Language(identifier: $0) }.first { $0.languageCode == .chinese }
+        let traditional = chinese.map { $0.script == .hanTraditional } ?? ["TW", "HK", "MO"].contains(region)
+        if !traditional { return text }
+        return text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
     }
 
     static func transcribe(_ file: URL, token: String, teamId: String) async throws -> String {
@@ -149,7 +175,9 @@ enum Whisper {
 
         let (data, response) = try await URLSession.shared.upload(for: request, from: body)
         let json = try? JSONDecoder().decode(JSONValue.self, from: data)
-        switch (response as? HTTPURLResponse)?.statusCode {
+        let status = (response as? HTTPURLResponse)?.statusCode
+        await TeamTextTransport.checkNotice(status, data)
+        switch status {
         case 200: break
         case 401: throw NuphosAPI.Failure.unauthorized
         default:
@@ -158,9 +186,8 @@ enum Whisper {
         guard var text = json?["text"]?.stringValue else {
             throw Failure(errorDescription: "The recording couldn't be transcribed.")
         }
-        // Whisper writes Mandarin in Simplified Chinese by default; convert it to Traditional.
         if json?["language"]?.stringValue == "chinese" {
-            text = text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
+            text = chineseScript(text)
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }

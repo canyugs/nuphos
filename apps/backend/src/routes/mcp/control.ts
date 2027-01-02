@@ -8,7 +8,7 @@ import { canReplyIn } from '@/lib/agent/devices/conversation-computer'
 import { frameEvent } from '@/lib/agent/live-turn'
 import { agentRuns, getLocalActiveAgentRun } from '@/lib/agent/run-admission'
 import { getActiveAgentRunForSession, readAgentRunFramesAfter } from '@/lib/agent/run-store'
-import { listRuntimeInstances } from '@/lib/claude-code-preview/runtime-catalog'
+import { listedRuntimes, listRuntimeInstances } from '@/lib/claude-code-preview/runtime-catalog'
 import { AppError } from '@/lib/errors'
 import { getTeamMembership } from '@/lib/identity'
 import { toolError, toolResult } from '@/lib/mcp/protocol'
@@ -34,7 +34,7 @@ export async function nuphosListRuntimes(
   if (!teamId) return toolError('`team_id` is required. Call nuphos_list_teams to see your teams.')
   if (!(await getTeamMembership(ctx.userId, teamId)))
     return toolError(`You are not a member of team ${teamId}.`)
-  const runtimes = await listRuntimeInstances(teamId, ctx.userId)
+  const runtimes = listedRuntimes(await listRuntimeInstances(teamId, ctx.userId))
 
   return toolResult({
     runtimes: runtimes.map((runtime) => ({
@@ -43,7 +43,7 @@ export async function nuphosListRuntimes(
       agent: runtime.provider,
       kind: runtime.kind,
       // Only an active, reachable agent takes a new conversation; a computer must be online.
-      available: runtime.local?.online !== false && runtime.local?.signedIn !== false,
+      available: runtime.local?.online !== false,
       ...(runtime.local ? { computer: runtime.local.deviceLabel } : {}),
     })),
   })
@@ -162,8 +162,16 @@ function parseCursor(value: string): { streamId: string; after: string } | null 
  * Without Redis (one replica, as a self-hosted compose stack runs) the run's
  * frames are only in this process: an entry id is the frame's position.
  */
-function localFramesAfter(owner: string, streamId: string, after: string, count: number) {
-  const run = [...agentRuns.values()].find((r) => r.userId === owner && r.streamId === streamId)
+function localFramesAfter(
+  owner: string,
+  sessionId: string,
+  streamId: string,
+  after: string,
+  count: number,
+) {
+  const run = [...agentRuns.values()].find(
+    (r) => r.userId === owner && r.sessionId === sessionId && r.streamId === streamId,
+  )
   const start = after === '-' ? 0 : Number(after)
 
   if (!run || !Number.isInteger(start) || start < 0) return []
@@ -203,8 +211,13 @@ export async function nuphosEvents(
   if (!active) return toolResult({ ...base, events: [], cursor: raw || null })
   const after = cursor && !ended ? cursor.after : '-'
   const entries =
-    (await readAgentRunFramesAfter(owner, active.streamId, after, EVENTS_PAGE)) ??
-    localFramesAfter(owner, active.streamId, after, EVENTS_PAGE)
+    (await readAgentRunFramesAfter(
+      owner,
+      conversation.sessionId,
+      active.streamId,
+      after,
+      EVENTS_PAGE,
+    )) ?? localFramesAfter(owner, conversation.sessionId, active.streamId, after, EVENTS_PAGE)
 
   return toolResult({
     ...base,

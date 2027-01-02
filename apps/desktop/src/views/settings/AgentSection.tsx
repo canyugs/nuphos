@@ -11,7 +11,9 @@ import { useStableCallback } from '../../hooks/useStableCallback'
 import { useToolbarPrimaryAction } from '../../hooks/useToolbarPrimaryAction'
 import { useWorkspaceTab } from '../../hooks/useWorkspaceTab'
 import { t } from '../../i18n'
+import { signedOutHere } from '../../lib/agentName'
 
+import { AddAccountDialog } from './AddAccountDialog'
 import { AddAgentDialog } from './AddAgentDialog'
 import { AgentList } from './AgentList'
 import { BoxSection } from './BoxSection'
@@ -60,7 +62,7 @@ export function AgentSection({
   onCount: (count: number) => void
   onLoading: (loading: boolean) => void
 }) {
-  const [adding, setAdding] = useState(false)
+  const [adding, setAdding] = useState<'account' | 'computer' | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   // Apart from the selection, so the panel keeps its agent while it slides shut.
   const [open, setOpen] = useState(false)
@@ -70,8 +72,10 @@ export function AgentSection({
   const listed = useAccountLabelledInstances(catalog.instances)
   const quotas = useRuntimeQuotas(teamId)
   const sectionOrder = useSectionOrder(teamId, AGENT_SECTION_IDS)
-  const instances = listed.filter((instance) =>
-    instance.label.toLowerCase().includes(filter.trim().toLowerCase()),
+  const instances = listed.filter(
+    (instance) =>
+      !signedOutHere(instance) &&
+      instance.label.toLowerCase().includes(filter.trim().toLowerCase()),
   )
   // Search does not close the panel, but a provider signing out removes it.
   const selected = listed.find((instance) => instance.id === selectedId)
@@ -93,8 +97,7 @@ export function AgentSection({
 
   usePanelEscape(panelShown && open, close)
 
-  // Any member may add their own computer; the dialog offers a Box only to administrators.
-  useToolbarPrimaryAction(isActive ? t('Add computer') : null, () => setAdding(true))
+  useToolbarPrimaryAction(isActive ? t('Add account') : null, () => setAdding('account'))
   useEffect(() => {
     onCount(instances.length)
   }, [instances.length, onCount])
@@ -111,11 +114,19 @@ export function AgentSection({
 
   return (
     <div className="t-agents-page flex min-h-0 flex-1 flex-col overflow-hidden">
-      {adding && (
+      {adding === 'account' && (
+        <AddAccountDialog
+          key={teamId}
+          teamId={teamId}
+          onClose={() => setAdding(null)}
+          onAdded={select}
+        />
+      )}
+      {adding === 'computer' && (
         <AddAgentDialog
           key={teamId}
           teamId={teamId}
-          onClose={() => setAdding(false)}
+          onClose={() => setAdding(null)}
           onAdded={select}
         />
       )}
@@ -138,12 +149,13 @@ export function AgentSection({
                   teamId={teamId}
                   instances={listed}
                   onSelect={select}
+                  onAddComputer={() => setAdding('computer')}
                   canCreate={isAdmin}
                 />
               ),
-              usage: instances.length > 0 && (
+              usage: listed.length > 0 && (
                 <div className="t-agents-reveal">
-                  <TokenUsage teamId={teamId} instances={instances} />
+                  <TokenUsage teamId={teamId} instances={listed} />
                 </div>
               ),
               // The retry banner stands in for the list when the catalog failed to load.

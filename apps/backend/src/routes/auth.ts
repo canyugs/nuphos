@@ -24,9 +24,9 @@ import {
 import { clientIp, signInSource } from '@/lib/request-origin'
 import { zv } from '@/lib/validate'
 import * as authMiddleware from '@/middleware/auth' // per request: see auth.late-binding.test.ts
-import { authAIConsent } from '@/routes/auth-ai-consent'
 import { authMcpConnections } from '@/routes/auth-mcp-connections'
 import { authMfa } from '@/routes/auth-mfa'
+import { authPrivacy } from '@/routes/auth-privacy'
 import { authSessions } from '@/routes/auth-sessions'
 import { socialAuth } from '@/routes/auth-social'
 import { createRouter } from '@/routes/registry/router'
@@ -42,7 +42,7 @@ router.include(socialAuth)
 router.include(authSessions)
 router.include(authMcpConnections)
 router.include(authMfa)
-router.include(authAIConsent)
+router.include(authPrivacy)
 
 router.handle('auth.me.list', requireAuth, (c) => {
   const cliToken = c.get('cliToken')
@@ -111,10 +111,7 @@ router.handle('auth.email.requestCode.create', async (c) => {
 })
 
 router.handle('auth.email.verifyCode.create', async (c) => {
-  const body = (await c.req.json().catch(() => null)) as {
-    email?: unknown
-    code?: unknown
-  } | null
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
   const email = typeof body?.email === 'string' ? body.email : ''
   const code = typeof body?.code === 'string' ? body.code.trim() : ''
 
@@ -123,7 +120,8 @@ router.handle('auth.email.verifyCode.create', async (c) => {
 
   await recordSignupSource(user, 'email', getCookie(c, FIRST_TOUCH_COOKIE))
 
-  return c.json(await startSession(c, { user, signedInAt }))
+  // Sent by nuphos.ai's server; recorded the same way as Google sign-in below.
+  return c.json(await startSession(c, { user, signedInAt }, body?.viaWebsite === true))
 })
 
 // ── Native-app sign-in (RFC 8252). These endpoints are unauthenticated by

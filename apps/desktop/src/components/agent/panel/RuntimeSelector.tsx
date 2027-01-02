@@ -7,15 +7,15 @@ import { useThisComputer } from '../../../hooks/useThisComputer'
 import { t } from '../../../i18n'
 import { agentName } from '../../../lib/agentName'
 import { agentProvider } from '../../../types/runtime'
+import { AddAccountDialog } from '../../../views/settings/AddAccountDialog'
 import { RuntimeUsageBar } from '../../../views/settings/RuntimeUsageBar'
 import { useAgentDevices } from '../../../views/settings/useAgentDevices'
-import { ConfirmDialog } from '../../ConfirmDialog'
-import { SharedComputerLearnMore } from '../../SharedComputerLearnMore'
 import { fieldClass } from '../../ui/input-group'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../../ui/menu'
 import { SummaryMenuNote, SummaryMenuRow } from '../summary/ChatSummaryRows'
 
 import { AgentProviderIcon } from './icons'
+import { RuntimeMoveConfirm } from './RuntimeMoveConfirm'
 import { selectedAgentReachability } from './runtimeControlSignOut'
 import { selectorBoxes } from './selectorBoxes'
 import { SelectorBoxMenu } from './SelectorBoxMenu'
@@ -24,7 +24,7 @@ import { usePickerFixes } from './usePickerFixes'
 
 import type { AgentDevice } from '../../../api/device-types'
 import type { RuntimeInstance, RuntimeQuota } from '../../../types/runtime'
-import type { ReactNode } from 'react'
+import type { ReactElement, ReactNode } from 'react'
 
 export type RuntimeControl = {
   /** Lets the selector ask each agent whether an update is available. */
@@ -42,7 +42,8 @@ export type RuntimeControl = {
   sessionId?: string
   /** Provider usage per runtime id, for the trigger and the list. */
   quotas?: ReadonlyMap<string, RuntimeQuota>
-  /** The model the selected agent answers with, once known: a Box's free one is warned about. */
+  /** The model the selected agent answers with, once known: its usage is the one shown, and a
+   *  Box's free one is warned about. */
   model?: string
   /** Picks the agent: the one a new conversation starts on, or — for an open
    *  conversation — the one it moves to. Absent, the list still shows each agent's
@@ -52,19 +53,18 @@ export type RuntimeControl = {
   selectDisabled?: boolean
   /** The runtime this conversation is bound to is disabled or gone. */
   unavailable?: boolean
-  /** A Bot's own last reply that failed (#7045). */
+  /** A Bot's own last reply that failed (#7045); pickRuntime: its button opens this list. */
   offlineAgent?: {
     kind: 'failed'
     text: string
     action: { label: string; run: () => void } | null
+    pickRuntime?: boolean
   }
   /** The composer only reports on the agent; it is picked elsewhere, as a Bot's in its details. */
   statusOnly?: boolean
   loading?: boolean
   error?: string | null
   onSettings?: () => void
-  /** New conversation: add a team agent in place, without leaving the conversation. */
-  onAddAgent?: () => void
   /** New conversation, and the team has no agent to run: sending sets one up, the draft waits. */
   onConnectAgent?: () => void
   /** A pick that needs the user's go-ahead before it takes effect. */
@@ -92,6 +92,7 @@ export function RuntimeSelector({
   value,
   options = [],
   quotas,
+  model,
   onSelect,
   selectDisabled,
   unavailable,
@@ -99,7 +100,6 @@ export function RuntimeSelector({
   error,
   onSettings,
   sessionId,
-  onAddAgent,
   confirm,
   hero = false,
   emptyLabel,
@@ -107,6 +107,7 @@ export function RuntimeSelector({
   asRow,
   rowFooter,
   asField,
+  trigger,
 }: RuntimeControl & {
   /** Lets the composer open the list, e.g. from the agent-status banner. */
   menuOpen?: boolean
@@ -123,10 +124,15 @@ export function RuntimeSelector({
   rowFooter?: ReactNode
   /** A full-width form field, boxed like the other inputs of a dialog, instead of a composer chip. Its list opens below. */
   asField?: boolean
+  trigger?: ReactElement
 }) {
   const owner = useThisComputer()
   const selected = value?.id ? options.find((instance) => instance.id === value.id) : undefined
   const [internalOpen, setInternalOpen] = useState(false)
+  const [adding, setAdding] = useState(false)
+  const addable = teamId && onSelect && !selectDisabled
+  // An open conversation stays where it is: picking is what moves it.
+  const added = sessionId ? undefined : onSelect
   const open = menuOpen ?? internalOpen
   const setOpen = (next: boolean) => {
     setInternalOpen(next)
@@ -137,7 +143,15 @@ export function RuntimeSelector({
     enabled: open && Boolean(teamId),
     teamId,
   })
-  const groups = selectorBoxes(options, devices.list?.devices)
+  // The list the menu closed with, shown again on opening until the next one arrives.
+  const [closedList, setClosedList] = useState(devices.list)
+
+  if (!open && closedList !== devices.list) setClosedList(devices.list)
+  // On the list or a submenu opened from it (React counts both), its meters stay as they are.
+  const [pointerOn, setPointerOn] = useState(false)
+
+  if (!open && pointerOn) setPointerOn(false)
+  const groups = selectorBoxes(options, devices.list?.devices, value?.id)
   const label = value
     ? agentName(selected ?? { ...(value.id ? { id: value.id } : {}), label: value.label }, owner)
     : loading
@@ -168,7 +182,7 @@ export function RuntimeSelector({
           {label}
         </span>
       )}
-      {value?.id && !asRow && <RuntimeUsageBar quota={quotas?.get(value.id)} chip />}
+      {value?.id && !asRow && <RuntimeUsageBar quota={quotas?.get(value.id)} model={model} chip />}
       {dot && (
         <span
           role="img"
@@ -191,22 +205,14 @@ export function RuntimeSelector({
   return (
     <>
       {dialogs}
-      {confirm && (
-        <ConfirmDialog
-          open
-          title={confirm.title}
-          description={
-            <>
-              {confirm.description} {confirm.sharedComputerDocs && <SharedComputerLearnMore />}
-            </>
-          }
-          confirmLabel={confirm.confirmLabel}
-          onConfirm={confirm.onConfirm}
-          onClose={confirm.onCancel}
-        />
+      {adding && teamId && (
+        <AddAccountDialog teamId={teamId} onClose={() => setAdding(false)} onAdded={added} />
       )}
+      <RuntimeMoveConfirm confirm={confirm} />
       <Menu open={open} onOpenChange={setOpen}>
-        {asRow ? (
+        {trigger ? (
+          <MenuTrigger data-keep="" render={trigger} />
+        ) : asRow ? (
           <SummaryMenuRow
             aria-label={t('Runtime: {label}', { label })}
             title={title}
@@ -246,7 +252,11 @@ export function RuntimeSelector({
               {t('Connect a runtime in Settings → Computers to get started.')}
             </p>
           )}
-          <div className="max-h-96 overflow-auto">
+          <div
+            className="max-h-96 overflow-auto"
+            onPointerEnter={() => setPointerOn(true)}
+            onPointerLeave={() => setPointerOn(false)}
+          >
             {onClear && (
               <MenuItem disabled={selectDisabled} onClick={onClear}>
                 {emptyLabel ?? t('None')}
@@ -258,6 +268,8 @@ export function RuntimeSelector({
                 group={group}
                 selectedId={value?.id}
                 metricsUnavailable={devices.error}
+                metricsLeftOver={devices.list === closedList}
+                metricsHeld={pointerOn}
                 quotas={quotas}
                 updates={updates}
                 fixes={fixes}
@@ -266,14 +278,15 @@ export function RuntimeSelector({
               />
             ))}
           </div>
-          {(onAddAgent ?? onSettings) && (
+          {(addable || onSettings) && (
             <>
               {groups.length > 0 && <MenuSeparator />}
-              {onAddAgent ? (
-                <MenuItem icon={<Plus className="h-3.5 w-3.5" />} onClick={onAddAgent}>
-                  {t('Add new runtime')}
+              {addable && (
+                <MenuItem icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setAdding(true)}>
+                  {t('Add account…')}
                 </MenuItem>
-              ) : (
+              )}
+              {onSettings && (
                 <MenuItem icon={<Settings2 className="h-3.5 w-3.5" />} onClick={onSettings}>
                   {t('Manage computers and runtimes')}
                 </MenuItem>

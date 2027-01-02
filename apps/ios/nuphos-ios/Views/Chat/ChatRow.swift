@@ -43,14 +43,17 @@ enum ChatRow: Identifiable, Equatable {
     case activity(text: String, live: Bool)
     /// The message being uploaded, before the server has it.
     case sending
-    /// A message the server never took, kept in place to retry or edit.
-    case failed
+    /// A message the server never took, kept in place to retry or edit. It
+    /// carries why, so the bubble redraws when that changes.
+    case failed(error: String?)
     case hint(id: String, text: String, isError: Bool)
     case event(id: String, event: ChatMessage.Event)
     /// A question someone answered, in place of the notice that told the agent.
     case answered(id: String, question: AnsweredQuestion)
     /// A chat's post, loop-guard line or typing bubble.
     case channel(id: String, item: ChannelItem)
+    /// A Task's open question, at the end of its transcript.
+    case question(BotQuestion)
 
     var id: String {
         switch self {
@@ -62,11 +65,33 @@ enum ChatRow: Identifiable, Equatable {
         case .activity: return "activity"
         case .sending: return "sending"
         case .failed: return "failed"
+        case .question(let question): return "question.\(question.id)"
         }
     }
 }
 
 extension ChatRow {
+    /// A row for each open question the transcript has no card for. It comes from the pending
+    /// listing, not the call, so it leaves once answered or dismissed anywhere.
+    static func questions(_ open: [BotQuestion], messages: [ChatMessage]) -> [ChatRow] {
+        // A secret, an integration and a plan already have their own card at the call.
+        let drawn = Set(messages.flatMap(\.parts).compactMap { part -> String? in
+            guard case .tool(let tool) = part else { return nil }
+            if tool.toolName == "plan_create" { return tool.toolCallId }
+            return tool.secretRequest != nil || tool.isIntegrationRequest ? tool.decisionRequestId : nil
+        })
+        return open.filter { !drawn.contains($0.request.id) }.map(ChatRow.question)
+    }
+
+    /// The row that shows a message: a person's, sent on its own or into a running turn, or an answer's first text.
+    static func rowID(for messageId: String, in rows: [ChatRow]) -> String? {
+        let sent = ["user.\(messageId)", "steering.\(messageId)", "event.\(messageId)"]
+        return rows.first { sent.contains($0.id) }?.id ?? rows.first {
+            if case .assistantText(_, messageId, _, _) = $0 { return true }
+            return false
+        }?.id
+    }
+
     /// A user-role message's row, a steering receipt's too: an agent's or a
     /// system's is an event line, a person's a bubble.
     static func userRow(_ message: ChatMessage, id: String, messageId: String, fallback: ChatMessage.Sender? = nil) -> ChatRow? {

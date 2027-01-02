@@ -22,6 +22,8 @@ export type NuphosUserDoc = {
   avatarURL: string
   language: string
   aiConsent?: { version: string; accepted: boolean; updatedAt: Date }
+  /** Installations that turned the usage data setting off; any one stops server-side analytics. */
+  usageDataOffDevices?: string[]
   passwordHash?: string
   sessionsInvalidBefore?: number
   profileEdited?: boolean
@@ -36,6 +38,8 @@ export type NuphosUserDoc = {
   mfaFailures?: { count: number; since: Date }
   /** A passkey ceremony's challenge for this account (mfa-passkeys.ts). */
   passkeyChallenge?: { value: string; createdAt: Date }
+  /** When every connected app was last signed out; approvals up to then stay refused. */
+  mcpDisconnectedAt?: Date
   createdAt: Date
   updatedAt: Date
   deletedAt?: Date
@@ -63,12 +67,6 @@ export type NuphosTeamDoc = {
   boxVcpuLimit?: number
   /** Faces beyond the open ones that this team can pick; set by an admin. */
   availableFaces?: string[]
-  /** USD of Monid usage included each month; written only by the billing service. */
-  monidMonthlyIncludedUsd?: number
-  /** Included meeting bot minutes per UTC month; unset falls back to the deployment default. */
-  meetingsMonthlyIncludedMinutes?: number
-  /** Minutes a month the team may spend in live voice calls; written only by the billing service. */
-  voiceMinutesLimit?: number
   /** Where the plan behind those limits is billed; written only by the billing service. */
   planSource?: 'stripe' | 'apple'
   /** Held while a Box starts in this team, so two starts cannot both pass its limit. */

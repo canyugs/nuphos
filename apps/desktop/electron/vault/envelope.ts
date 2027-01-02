@@ -2,7 +2,7 @@
 // CLI's (`apps/cli/src/envelope.rs`): `e2e1.<keyVersion>.<base64url(salt ‖ nonce ‖ ct ‖ tag)>`,
 // sealed with AES-256-GCM under a key derived per value from the team key with HKDF-SHA256.
 
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from 'node:crypto'
 
 const KINDS = ['message', 'event', 'memory', 'title'] as const
 
@@ -42,11 +42,12 @@ export const isEnvelope = (value: string) => PREFIX.test(value)
  * anywhere in a string: a steer with files comes back as its envelope and then their names.
  * Each body stops where the next `e2e1.` begins and is at least OVERHEAD bytes long. A chat's
  * post in an agent's page follows the chat it is sealed for (the backend's `sealedFor`).
+ * In JSON text a line break before one is `\n`, whose letter is no part of a word.
  * `{59}` then `*`, since `{59,}` overflows V8's stack on a long message.
  */
 export const SEALED =
   // eslint-disable-next-line sonarjs/regex-complexity -- the simpler forms miss a long payload or end it in the wrong place
-  /(?:sealed-for:([\w-]+):|(?<![\w-]))((?:e2e1\.[1-9]\d{0,3}\.[\w-]{59}[\w-]*)+)(?<!e2e1(?=\.))(?!(?!e2e1\.)[\w-])/g
+  /(?:sealed-for:([\w-]+):|(?<!(?<!\\)[\w-]))((?:e2e1\.[1-9]\d{0,3}\.[\w-]{59}[\w-]*)+)(?<!e2e1(?=\.))(?!(?!e2e1\.)[\w-])/g
 
 /**
  * The place every title and Bot's name is sealed for (nuphos/nuphos#7148), instead of its own
@@ -55,7 +56,7 @@ export const SEALED =
 export const NAME = 'name'
 const NAMED = `sealed-for:${NAME}:`
 
-export const holdsName = (text: string) => text.includes(NAMED)
+export const holdsName = (text: string) => text.includes(`${NAMED}e2e1.`)
 
 export const sealName = (teamKey: Buffer, version: number, teamId: string, name: string) =>
   NAMED +
@@ -63,6 +64,22 @@ export const sealName = (teamKey: Buffer, version: number, teamId: string, name:
 
 /** The envelopes of a SEALED run. */
 export const envelopes = (run: string) => run.split(/(?=e2e1\.)/)
+
+/** The team key's versions in `held`, each by its number. */
+export const keyIn = (held?: Map<number, Buffer>) => (version: number) => {
+  const key = held?.get(version)
+
+  if (!key) throw new Error('This computer does not hold that version of the team key.')
+
+  return key
+}
+
+/** The newest key version the envelopes in `text` name, for a computer that holds older ones. */
+export const newestVersion = (text: string) => {
+  const versions = [...text.matchAll(/e2e1\.([1-9]\d{0,3})\./g)].map((match) => Number(match[1]))
+
+  return versions.length ? Math.max(...versions) : undefined
+}
 
 /**
  * `text` with every run of envelopes as `open` gives it. A chat's post is written as the backend
@@ -84,29 +101,43 @@ export const openRuns = (
 
 /** A chat's post opened for an agent. One that cannot open says so, and the rest still reads. */
 export function openPost(keys: Map<number, Buffer>, teamId: string, chatId: string, run: string) {
-  const key = (version: number) => {
-    const held = keys.get(version)
-
-    if (!held) throw new Error('no key of that version')
-
-    return held
-  }
   const at: Place = { teamId, kind: 'message', recordId: chatId, field: 'text' }
 
   try {
     return envelopes(run)
-      .map((one) => openField(key, at, one))
+      .map((one) => openField(keyIn(keys), at, one))
       .join('')
   } catch {
     return UNREADABLE
   }
 }
 
-export function sealField(teamKey: Buffer, version: number, at: Place, plain: string): string {
+/** One retry's salt and nonce: any other text, place or key gets others, as if they were random. */
+function repeated(teamKey: Buffer, at: Place, plain: string, retry: string): Buffer {
+  const key = Buffer.from(hkdfSync('sha256', teamKey, '', 'nuphos-e2e/v1 retry', 32))
+
+  return createHmac('sha256', key)
+    .update(JSON.stringify([associated(at).toString('utf-8'), retry, plain]))
+    .digest()
+}
+
+/**
+ * A call the server knows again by its key names it as `retry`: the same text is sealed the same
+ * then, so the server can tell a retry from another text under that key.
+ */
+export function sealField(
+  teamKey: Buffer,
+  version: number,
+  at: Place,
+  plain: string,
+  retry?: string,
+): string {
   if (!Number.isInteger(version) || version < 1 || version > MAX_VERSION)
     throw new Error('invalid key version')
-  const salt = randomBytes(SALT)
-  const nonce = randomBytes(NONCE)
+  const drawn =
+    retry === undefined ? randomBytes(SALT + NONCE) : repeated(teamKey, at, plain, retry)
+  const salt = drawn.subarray(0, SALT)
+  const nonce = drawn.subarray(SALT, SALT + NONCE)
   const cipher = createCipheriv('aes-256-gcm', recordKey(teamKey, salt, at.kind), nonce)
 
   cipher.setAAD(associated(at))

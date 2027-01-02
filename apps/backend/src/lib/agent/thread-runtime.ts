@@ -1,17 +1,17 @@
 import { authRefusedRuntimes } from '@/lib/claude-code-preview/runtime-auth-refusal'
-import { listRuntimeInstances, listRuntimeQuotas } from '@/lib/claude-code-preview/runtime-catalog'
+import {
+  listedRuntimes,
+  listRuntimeInstances,
+  listRuntimeQuotas,
+} from '@/lib/claude-code-preview/runtime-catalog'
 import { runtimeModelCatalog } from '@/lib/claude-code-preview/runtime-models'
 import { runtimeLabel } from '@/lib/claude-code-preview/runtime-provider'
 import { conversationSessionConfig } from '@/lib/claude-code-preview/session-config'
-import {
-  pickOf,
-  storedPick,
-  unofferedChoiceMessage,
-} from '@/lib/claude-code-preview/session-config-options'
+import { pickOf, unofferedChoiceMessage } from '@/lib/claude-code-preview/session-config-options'
 import { AppError } from '@/lib/errors'
 
 import { getConversationBySessionId } from './db'
-import { liveAttachment } from './db/shared'
+import { savedPick } from './db/settings-history'
 
 import type { AgentConversation } from './db'
 import type { SettingsChangeBy } from './db/settings-history'
@@ -32,7 +32,7 @@ export function unavailableReason(
   if (instance.local?.shared)
     return "A teammate's computer: its owner can see the work, so only you can move a conversation there, from the Desktop."
   if (instance.local?.signedIn === false)
-    return `Signed out: sign in to ${runtimeLabel(instance.provider)} from the Runtimes page first.`
+    return `Signed out: sign in to ${runtimeLabel(instance.provider)} from New runtime first.`
 
   return authRefused
     ? `Sign-in refused: ${runtimeLabel(instance.provider)} refused this agent's sign-in on its last turn. Sign it in again first.`
@@ -72,7 +72,10 @@ export async function threadRuntimes(
   actor: { teamId: string; userId: string },
   currentRuntimeId: string | undefined,
 ) {
-  const instances = await listRuntimeInstances(actor.teamId, actor.userId)
+  const instances = listedRuntimes(
+    await listRuntimeInstances(actor.teamId, actor.userId),
+    currentRuntimeId,
+  )
   const [quotas, models, refused] = await Promise.all([
     listRuntimeQuotas(instances),
     Promise.all(instances.map((instance) => offeredModels(actor, instance.id))),
@@ -125,10 +128,7 @@ export type ThreadModelPick = { model?: string; effort?: string; fast?: string }
 
 /** The model, effort and fast mode a conversation runs with: what a thread it starts begins on. */
 export function currentPick(conversation: AgentConversation): ThreadModelPick {
-  const attachment = liveAttachment(conversation)
-  const { model, ...settings } = attachment
-    ? storedPick(attachment)
-    : (conversation.initialSessionConfig ?? {})
+  const { model, ...settings } = savedPick(conversation)
 
   // A session on Claude Code's "Default" reports `default`, which no catalog
   // lists: it means the agent's default, what a session given no model runs.

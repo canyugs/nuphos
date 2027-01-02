@@ -72,14 +72,23 @@ async function register(clientName: string | null = 'Claude', redirectUris = [LO
   return client._id
 }
 
+type Access = { scope?: string; teamIds?: string[] }
+
 /** The code a person's approval on the consent page hands the client. */
-const approve = (clientId: string, redirectUri = LOOPBACK, by = userId, approvedAt = new Date()) =>
+const approve = (
+  clientId: string,
+  redirectUri = LOOPBACK,
+  by = userId,
+  approvedAt = new Date(),
+  { scope = 'mcp', teamIds }: Access = {},
+) =>
   store.issueAuthCode({
     clientId,
     userId: by,
     redirectUri,
     codeChallenge,
-    scope: 'mcp',
+    scope,
+    teamIds,
     resource: resourceUrl(),
     approvedAt,
   })
@@ -101,6 +110,15 @@ const refresh = (clientId: string, refreshToken: string) =>
 
 async function signIn(clientId: string, redirectUri = LOOPBACK, by = userId): Promise<Tokens> {
   const response = await exchange(clientId, await approve(clientId, redirectUri, by), redirectUri)
+
+  expect(response.status).toBe(200)
+
+  return (await response.json()) as Tokens
+}
+
+async function signInWith(clientId: string, access: Access): Promise<Tokens> {
+  const code = await approve(clientId, LOOPBACK, userId, new Date(), access)
+  const response = await exchange(clientId, code)
 
   expect(response.status).toBe(200)
 
@@ -464,6 +482,7 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('connected AI tools', () => {
           userId,
           clientId,
           redirectUri: LOOPBACK,
+          scope: spent.scope,
           approvedAt: store.authCodeApprovedAt(spent),
         }),
       ).toBeNull()
@@ -485,6 +504,7 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('connected AI tools', () => {
           userId,
           clientId,
           redirectUri: LOOPBACK,
+          scope: spent.scope,
           approvedAt: store.authCodeApprovedAt(spent),
         }),
       ).toBeNull()
@@ -564,6 +584,87 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('connected AI tools', () => {
     await expectRefused(clientId, before)
   })
 
+  describe('signing in again with other access', () => {
+    const cases: [string, Access, Access][] = [
+      ['a narrower scope', {}, { scope: 'decisions' }],
+      ['a team limit', {}, { teamIds: ['team-a'] }],
+      ['fewer teams', { teamIds: ['team-a', 'team-b'] }, { teamIds: ['team-a'] }],
+      ['other teams', { teamIds: ['team-a'] }, { teamIds: ['team-b'] }],
+    ]
+
+    test.each(cases)('with %s ends what was issued before', async (_name, first, next) => {
+      const clientId = await register()
+      const old = await signInWith(clientId, first)
+      const late = await approve(clientId, LOOPBACK, userId, new Date(), first)
+
+      await Bun.sleep(5)
+      const tokens = await signInWith(clientId, next)
+
+      const again = await signInWith(clientId, next)
+
+      await expectRefused(clientId, old)
+      expect((await exchange(clientId, late)).status).toBe(400)
+      await expectWorks(clientId, tokens)
+      await expectWorks(clientId, again)
+      expect(await list()).toHaveLength(1)
+    })
+
+    test.each<[string, Access, Access]>([
+      [
+        'the same access',
+        { scope: 'decisions', teamIds: ['a'] },
+        { scope: 'decisions', teamIds: ['a'] },
+      ],
+      ['a wider scope', { scope: 'decisions' }, {}],
+      ['more teams', { teamIds: ['a'] }, { teamIds: ['a', 'b'] }],
+      ['all teams', { teamIds: ['a'] }, {}],
+    ])('with %s keeps earlier tokens', async (_name, first, next) => {
+      const clientId = await register()
+      const old = await signInWith(clientId, first)
+      const tokens = await signInWith(clientId, next)
+
+      await expectWorks(clientId, old)
+      await expectWorks(clientId, tokens)
+    })
+
+    test.each<[string, Access]>([
+      ['decisions only', { scope: 'decisions' }],
+      ['one team', { teamIds: ['team-a'] }],
+    ])('treats a tool with no record yet as full access, then %s', async (_, access) => {
+      const clientId = await register()
+      const legacy = await legacyToken(clientId)
+      const late = await approve(clientId)
+
+      await Bun.sleep(5)
+      const tokens = await signInWith(clientId, access)
+
+      expect((await refresh(clientId, legacy)).status).toBe(400)
+      expect((await exchange(clientId, late)).status).toBe(400)
+      await expectWorks(clientId, tokens)
+    })
+
+    test('keeps an older token when a tool with no record gets full access again', async () => {
+      const clientId = await register()
+      const legacy = await legacyToken(clientId)
+
+      const tokens = await signIn(clientId)
+
+      expect((await refresh(clientId, legacy)).status).toBe(200)
+      await expectWorks(clientId, tokens)
+    })
+
+    test('treats a connection without recorded access as full access', async () => {
+      const clientId = await register()
+      const old = await signIn(clientId)
+
+      await mcpConnections().updateOne({ userId, clientId }, { $unset: { scope: '', teamIds: '' } })
+      const tokens = await signInWith(clientId, { teamIds: ['team-a'] })
+
+      await expectRefused(clientId, old)
+      await expectWorks(clientId, tokens)
+    })
+  })
+
   test('two first sign-ins at the same time share one connection, and both work', async () => {
     const clientId = await register()
     const both = await Promise.all([signIn(clientId), signIn(clientId)])
@@ -581,6 +682,81 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('connected AI tools', () => {
 
     expect(await list()).toEqual([])
     await expectRefused(clientId, tokens)
+  })
+
+  test('a sign-in that overlaps signing out ends with it', async () => {
+    const clientId = await register()
+    const approvedAt = new Date()
+    const insertOne = Reflect.get(Collection.prototype, 'insertOne') as Collection['insertOne']
+    let signedOut = false
+    // The code is already spent when the other request signs the person out.
+    const spy = spyOn(Collection.prototype, 'insertOne').mockImplementation(async function (
+      this: Collection,
+      ...args
+    ) {
+      if (this.collectionName === 'mcp_oauth_connections' && !signedOut) {
+        signedOut = true
+        await connections.revokeAllMcpOAuthGrants(userId)
+      }
+
+      return insertOne.apply(this, args)
+    })
+    let tokens: Tokens
+
+    try {
+      tokens = await signIn(clientId)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(signedOut).toBe(true)
+    await expectRefused(clientId, tokens)
+    // An approval from before it that is only stored now is refused too.
+    const late = await approve(clientId, LOOPBACK, userId, approvedAt)
+
+    expect((await exchange(clientId, late)).status).toBe(400)
+    // A new approval afterwards works.
+    await Bun.sleep(1100)
+    await expectWorks(clientId, await signIn(clientId))
+  })
+
+  test('signing out the other devices ends every connection', async () => {
+    const clientId = await register()
+    const tokens = await signIn(clientId)
+    const response = await app.request('/auth/sessions', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${session}` },
+    })
+
+    expect(response.status).toBe(200)
+    expect(await list()).toEqual([])
+    await expectRefused(clientId, tokens)
+    expect(await listUserSessions(userId)).toHaveLength(1)
+  })
+
+  // The clients offer the action only while another device is listed.
+  test('keeps the other devices listed when the apps cannot be disconnected', async () => {
+    await createUserSession(userId)
+    const updateMany = Reflect.get(Collection.prototype, 'updateMany') as Collection['updateMany']
+    const failing = spyOn(Collection.prototype, 'updateMany').mockImplementation(async function (
+      this: Collection,
+      ...args
+    ) {
+      if (this.collectionName === mcpConnections().collectionName) throw new Error('write failed')
+
+      return updateMany.apply(this, args)
+    })
+
+    try {
+      const response = await app.request('/auth/sessions', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${session}` },
+      })
+
+      expect(response.status).toBe(500)
+    } finally {
+      failing.mockRestore()
+    }
+    expect(await listUserSessions(userId)).toHaveLength(2)
   })
 
   describe('only the person signed in to a session', () => {

@@ -12,6 +12,8 @@ import { errorHandler } from '@/lib/errors'
 import { mintCliToken } from '@/lib/identity/cli-tokens'
 import { teams, users } from '@/lib/identity/shared'
 
+import { answered } from '../../../desktop/electron/vault/turn-seal.ts'
+
 import { agent } from './agent'
 
 const PLAIN = new ObjectId()
@@ -124,6 +126,18 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('a transcript upload in an encryp
     [{ type: 'tool', toolCallId: 'c', output: { exitCode: 0, lines: [SEALED, 'fictional'] } }],
     [{ type: 'tool', toolCallId: 'c', output: [{ type: 'fictional words', text: SEALED }] }],
     [{ type: 'tool', toolCallId: 'c', output: { note: 'text' }, errorText: SEALED }],
+    [{ type: 'tool', toolCallId: 'c', output: { 'fictional words': 1 } }],
+    [{ type: 'tool-Bash', toolCallId: 'c', input: { command: 'fictional words' } }],
+    [{ type: 'tool-Bash', toolCallId: 'c', input: 'fictional words' }],
+    [{ type: 'tool', toolCallId: 'c', input: { channelId: 'fictional words' } }],
+    [{ type: 'tool', toolCallId: 'c', input: { note: 'chat-1', server: 's', tool: 't' } }],
+    [
+      {
+        type: 'tool',
+        toolCallId: 'c',
+        input: { server: 'nuphos', tool: 'channel_read', arguments: { query: 'fictional' } },
+      },
+    ],
   ])('refuses plaintext %o and stores nothing', async (part) => {
     expect(await upload(ENCRYPTED, [part])).toMatchObject({
       status: 409,
@@ -166,6 +180,16 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('a transcript upload in an encryp
           ok: true,
           note: '',
           at: null,
+        },
+      },
+      {
+        type: 'tool',
+        toolCallId: 'f',
+        state: 'input-available',
+        input: {
+          server: 'nuphos',
+          tool: 'channel_read',
+          arguments: { channelId: 'chat-1', query: SEALED, limit: 5 },
         },
       },
       { type: 'memory-provenance', id: 'p', personalIds: [], teamIds: [] },
@@ -217,6 +241,30 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('a transcript upload in an encryp
     ],
     [
       {
+        type: 'dynamic-tool',
+        toolCallId: 'c',
+        toolName: 'Read',
+        state: 'approval-responded',
+        startedAt: 1,
+        subagent: true,
+        input: { threadId: 'task-1', path: SEALED },
+        title: extra,
+        callProviderMetadata: { cli: { title: extra } },
+        approval: { id: 'a', approved: true, reason: extra, source: extra },
+      },
+      {
+        type: 'dynamic-tool',
+        toolCallId: 'c',
+        toolName: 'Read',
+        state: 'approval-responded',
+        startedAt: 1,
+        subagent: true,
+        input: { threadId: 'task-1', path: SEALED },
+        approval: { id: 'a', approved: true },
+      },
+    ],
+    [
+      {
         type: 'memory-ingest',
         id: 'n',
         sessionId: 'x',
@@ -230,6 +278,22 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('a transcript upload in an encryp
     ],
   ])('stores only the known fields of %o', async (sent, kept) => {
     expect((await upload(ENCRYPTED, [sent])).parts).toEqual([kept])
+  })
+
+  test('takes a tool answer with a picture as a computer seals it', async () => {
+    const output = answered(
+      [
+        { type: 'text', text: 'fictional words' },
+        { type: 'image', data: 'iVBORw0KGgo', mimeType: 'image/png' },
+      ],
+      () => SEALED,
+    )
+
+    expect(
+      await upload(ENCRYPTED, [
+        { type: 'tool-Bash', toolCallId: 'c', state: 'output-available', input: {}, output },
+      ]),
+    ).toMatchObject({ status: 200, stored: 1 })
   })
 
   test('takes memory labels from the server only', async () => {

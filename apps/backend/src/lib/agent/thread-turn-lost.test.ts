@@ -12,8 +12,8 @@ import { clearPendingUserMessages } from './pending-messages'
 import { listPendingUserMessages } from './pending-queue'
 import { startThreadTurn } from './thread-bridge'
 import { installTurnRunner, resetTurnRunner } from './turn-runner'
-import { FAILED_UNSEEN, FINISHED_UNSEEN } from './lost-turn'
-import { noteLostTurn, requeuedAfter } from './undelivered-send'
+import { FAILED_UNSEEN, FINISHED_UNSEEN, LOST_TURN, NEVER_DELIVERED } from './lost-turn'
+import { noteLostTurn, requeuedAfter, settleLostTurn } from './undelivered-send'
 
 import type { AgentConversation, AgentCredentialAccess } from './db'
 import type { PendingUserMessage } from './pending-messages'
@@ -78,6 +78,7 @@ useDb({
 const appended: { sessionId: string; text: string }[] = []
 
 useAgentDb({
+  conversationStoppedSince: async () => false,
   appendConversationMessages: async ({ sessionId, messages }) => {
     for (const message of messages)
       appended.push({ sessionId, text: JSON.stringify(message.parts) })
@@ -345,6 +346,28 @@ test('a turn a restart cut off goes back without an earlier wait on its computer
 })
 
 // #6001: sending a fire that already ran a tool again would run that tool a second time.
+test('a turn lost after a lookup wait goes back without the old start', async () => {
+  const uncheckedSince = new Date(Date.now() - 61 * 60_000).toISOString()
+
+  for (const reason of [LOST_TURN, NEVER_DELIVERED]) {
+    const wake: PendingUserMessage = {
+      id: 'wake',
+      renderedText: 'CI passed',
+      source: 'agent.resource',
+      receivedAt: new Date().toISOString(),
+      metadata: systemSender({ kind: 'trigger', triggerId: '0123456789abcdef01234567' }, 'CI'),
+      uncheckedSince,
+    }
+
+    await settleLostTurn(data, [wake], { reason, ranTools: false })
+    const [waiting] = await listPendingUserMessages('owner', data.targetSessionId)
+
+    expect(waiting?.id).toBe('wake')
+    expect(waiting?.uncheckedSince).toBeUndefined()
+    await clearPendingUserMessages('owner', data.targetSessionId)
+  }
+})
+
 test('a Trigger fire that ran a tool before the restart is not queued again', async () => {
   attach(true, 'idle')
   finishReasons = ['connection-lost-after-tools']
@@ -515,4 +538,46 @@ test('a computer that never comes back does not hold the session', async () => {
   ).run
 
   expect(released).toBe(1)
+})
+
+test('a thread turn the agent never received goes back to the queue, with nothing said', async () => {
+  let reclaims = 0
+  let puts = 0
+
+  sessionsByConversation.set('team:child', {
+    openabSessionId: 'sess-1',
+    reattached: Promise.resolve(true),
+    client: {
+      // The runtime gives a prompt up once.
+      reclaimPrompt: async () => ++reclaims === 1,
+      getSessionExecutionState: async () => ({ state: 'dormant' }),
+    },
+  } as unknown as TeamSession)
+  installTurnRunner({
+    claimAgentRunOrEnqueue: async () => ({ mode: 'run', carried: [], release: () => {} }),
+    runAgentForTrigger: async (args) => {
+      runs.push(args)
+      args.onPromptLost?.({
+        id: 'prompt-1',
+        sentAt: new Date(),
+        putBack: async () => {
+          puts += 1
+
+          return false
+        },
+      })
+
+      return { status: 'completed', finishReason: 'connection-lost' }
+    },
+  })
+  await (
+    await startThreadTurn(data)
+  ).run
+  await settle()
+
+  expect(puts).toBe(1)
+  expect((await listPendingUserMessages('owner', 'child')).map((m) => m.id)).toEqual(['delivery'])
+  // Its sender hears nothing: it has not failed, and no second run has started yet.
+  expect(runs.map((run) => run.sessionId)).toEqual(['child'])
+  expect(cutOffLines()).toEqual([])
 })

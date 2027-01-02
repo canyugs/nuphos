@@ -7,18 +7,24 @@
 // Sealed text keeps its conversation, not its order: nothing stops reordering within one. What
 // the agent sends with its Nuphos tools is sealed on the way too (tools.ts).
 
-import { SEALED, envelopes, openPost, openRuns, sealField } from './envelope.ts'
+import { redactTokenShapesSync } from '../../../backend/src/lib/secrets/scan-sync.ts'
+
+import { SIGN_IN, openedAnswer } from './device-settings.ts'
+import { holdsName, sealField } from './envelope.ts'
+import { ending } from './failure.ts'
 import { toolsEndpoint } from './tools.ts'
 import { chunkShape, frameSealed, parse, stateSealed, terminalAnswers } from './turn-frames.ts'
-import { ended, heldReply } from './turn-reply.ts'
-import { at, openOne, sealer } from './turn-seal.ts'
+import { hasEnvelope, openSettings, opened } from './turn-prompt.ts'
+import { ended, endsReply, heldReply, isShown } from './turn-reply.ts'
+import { at, sealer } from './turn-seal.ts'
 
 import type { SocketEvent, SocketLike } from '../main/local-runtime/tunnel-streams.ts'
+import type { SealedTeams } from './sealed-teams.ts'
 import type { Rpc } from './turn-frames.ts'
 
 export type Keys = (teamId: string, version?: number) => Promise<Map<number, Buffer>>
 /** A turn's conversation and key, with the conversation above it when the session is a Task's. */
-type Bound = {
+export type Bound = {
   teamId: string
   conversationId: string
   version: number
@@ -40,45 +46,6 @@ type Turns = {
 /** Requests whose answer is a runtime state, which names the session's tools. */
 const STATE = new Set(['_openab/session/state', '_openab/session/requests'])
 
-/**
- * Every envelope in the prompt's text blocks opened for `bound`'s conversation; throws otherwise.
- * `sealed` gets each opened block's text as it came, so its echo can go back sealed the same way.
- */
-function opened(
-  prompt: unknown,
-  bound: Bound,
-  keys: Map<number, Buffer>,
-  sealed?: Map<string, string>,
-) {
-  if (!Array.isArray(prompt)) return prompt
-  const key = (version: number) => {
-    const held = keys.get(version)
-
-    if (!held) throw new Error('This computer does not hold that version of the team key.')
-
-    return held
-  }
-
-  return prompt.map((block: unknown) => {
-    const { type, text } = (block ?? {}) as { type?: unknown; text?: unknown }
-
-    if (type !== 'text' || typeof text !== 'string') return block
-    const open = openRuns(text, (run, chatId, quoted) => {
-      if (chatId) return openPost(keys, bound.teamId, chatId, run)
-      const plain = envelopes(run)
-        .map((one) => openOne(key, bound, one))
-        .join('')
-
-      // What an earlier tool call was given stands in the prompt as JSON.
-      return quoted ? JSON.stringify(plain).slice(1, -1) : plain
-    })
-
-    sealed?.set(open, text)
-
-    return { ...(block as object), text: open }
-  })
-}
-
 /** A frame of an agent session bound to an encrypted conversation, with that conversation. */
 function inTurn(data: unknown, bound: Map<string, Bound>) {
   const message = typeof data === 'string' ? parse(data) : undefined
@@ -87,36 +54,26 @@ function inTurn(data: unknown, bound: Map<string, Bound>) {
   return message && turn ? { message, turn } : undefined
 }
 
-const hasEnvelope = (prompt: unknown) =>
-  Array.isArray(prompt) &&
-  prompt.some((block: unknown) => {
-    const { type, text } = (block ?? {}) as { type?: unknown; text?: unknown }
-
-    return type === 'text' && typeof text === 'string' && new RegExp(SEALED.source).test(text)
-  })
-
 /**
- * `connect` with every runtime socket it opens sealing its turns. `keys` is the team key's
- * versions; where this computer holds none it throws, and an encrypted turn is refused.
+ * What makes each runtime socket seal its turns. `teams` reads the team key's versions; where this
+ * computer holds none it throws, and an encrypted turn is refused. So is a plain one opened for
+ * `teamId` once that team's turns came sealed.
  */
-export function sealingTurns<A extends unknown[]>(
-  keys: Keys,
-  connect: (...args: A) => SocketLike | null,
-) {
-  const turns: Turns = { bound: new Map(), steers: new Map(), tools: toolsEndpoint() }
+export function sealingTurns(teams: SealedTeams) {
+  const turns: Turns = { bound: new Map(), steers: new Map(), tools: toolsEndpoint(teams.keys) }
 
-  return (...args: A) => {
-    const runtime = connect(...args)
-
-    return runtime && sealedSocket(runtime, keys, turns)
-  }
+  return (runtime: SocketLike, teamId?: string, agent?: string) =>
+    sealedSocket(runtime, teams, turns, teamId, agent)
 }
 
 function sealedSocket(
   runtime: SocketLike,
-  keys: Keys,
+  teams: SealedTeams,
   { bound, steers, tools }: Turns,
+  openedFor?: string,
+  agent?: string,
 ): SocketLike {
+  const { keys } = teams
   const listeners: ((event: SocketEvent) => void)[] = []
   // This socket's encrypted turns and requests for a bound session's runtime state, by id.
   const asked = new Map<unknown, { method: string; sessionId: string }>()
@@ -128,6 +85,7 @@ function sealedSocket(
   let inbound: Promise<unknown> | undefined
 
   async function admit(message: Rpc): Promise<Rpc> {
+    if (message.method === SIGN_IN) return openedAnswer(message, teams, openedFor, agent)
     const params = message.params ?? {}
     const sessionId = String(params.sessionId)
     const named = params._meta?.['ai.nuphos/e2e'] as Partial<Bound> | undefined
@@ -149,6 +107,7 @@ function sealedSocket(
       const prompt = opened(params.prompt, turn, held)
       const meta = await tools(params._meta, sessionId, turn)
 
+      teams.remember(teamId)
       bound.set(sessionId, turn)
       asked.set(message.id, { method: message.method, sessionId })
 
@@ -162,28 +121,45 @@ function sealedSocket(
       const prompt = opened(params.prompt, was, held, sealed)
 
       if (typeof params.messageId === 'string') steers.set(params.messageId, sealed)
+      asked.set(message.id, { method: String(message.method), sessionId })
 
       return { ...message, params: { ...params, prompt } }
     }
-    if (hasEnvelope(params.prompt)) throw new Error('The turn does not name its conversation.')
+    if (hasEnvelope(params.prompt) || !teams.takesPlain(openedFor))
+      throw new Error('The turn does not name its conversation.')
 
     return message
+  }
+
+  /** A frame whose settings say who a Bot's agent is, with that in words. */
+  async function told(message: Rpc): Promise<Rpc> {
+    const { params } = message
+
+    if (!params?._meta) return message
+    const named = params._meta['ai.nuphos/e2e'] as Partial<Bound> | undefined
+    const teamId = named?.teamId ?? bound.get(String(params.sessionId))?.teamId ?? openedFor
+    const _meta = (await openSettings(params._meta, keys, teamId)) as typeof params._meta
+
+    return { ...message, params: { ...params, _meta } }
   }
 
   function send(data: string | Uint8Array) {
     const message = typeof data === 'string' ? parse(data) : undefined
     const method = String(message?.method)
-    const turn = method === 'session/prompt' || method === '_openab/session/steer'
+    const turn = ['session/prompt', '_openab/session/steer', SIGN_IN].includes(method)
     const sessionId = String(message?.params?.sessionId)
+    const opens = turn || (typeof data === 'string' && holdsName(data))
 
     if (message && STATE.has(method) && bound.has(sessionId))
       asked.set(message.id, { method, sessionId })
 
-    if (!inbound && !turn) return runtime.send(data)
+    if (!inbound && !opens) return runtime.send(data)
     inbound = (inbound ?? Promise.resolve())
       .then(async () => {
-        if (!message || !turn) return runtime.send(data)
-        const admitted = await admit(message).catch((error: unknown) => refuse(message, error))
+        if (!message || !opens) return runtime.send(data)
+        const admitted = await told(message)
+          .then((open) => (turn ? admit(open) : open))
+          .catch((error: unknown) => refuse(message, error))
 
         if (admitted) runtime.send(JSON.stringify(admitted))
       })
@@ -192,12 +168,13 @@ function sealedSocket(
   }
   function refuse(message: Rpc, error: unknown) {
     const reason = error instanceof Error ? error.message : String(error)
+    const what = message.method === SIGN_IN ? 'Sign-in answer' : 'End-to-end encrypted turn'
 
     if (message.id !== undefined)
       deliver({
         jsonrpc: '2.0',
         id: message.id,
-        error: { code: -32602, message: `End-to-end encrypted turn refused: ${reason}` },
+        error: { code: -32602, message: `${what} refused: ${reason}` },
       })
   }
 
@@ -229,7 +206,7 @@ function sealedSocket(
     const sent = steers.get(String(update.id))?.get(update.text)
 
     steers.delete(String(update.id))
-    const text = sent ?? sealer(turn)(update.text, 'text')
+    const text = sent ?? sealer(turn)(redactTokenShapesSync(update.text), 'text')
 
     return { ...message, params: { ...message.params, update: { ...update, text } } }
   }
@@ -241,7 +218,7 @@ function sealedSocket(
       const { message, turn } = found
       const { sessionId, update } = message.params ?? {}
 
-      replies.get(String(sessionId))?.before(ended(update?.snapshot))
+      replies.get(String(sessionId))?.before(endsReply(update), isShown(message))
 
       return deliver(frameSealed(answering(steering(message, turn)), sealer(turn)))
     }
@@ -251,11 +228,17 @@ function sealedSocket(
     const turn = request && bound.get(request.sessionId)
 
     if (request && turn) {
-      const isState = STATE.has(request.method)
+      const { method, sessionId } = request
+      const seal = sealer(turn)
+      const isState = STATE.has(method)
 
       asked.delete(answer.id)
-      replies.get(request.sessionId)?.before(!isState || ended(answer.result))
-      if (isState) return deliver({ ...answer, result: stateSealed(answer.result, sealer(turn)) })
+      replies.get(sessionId)?.before(method === 'session/prompt' || ended(answer.result))
+
+      return deliver({
+        ...ending(answer, seal),
+        ...(isState && { result: stateSealed(answer.result, seal) }),
+      })
     }
     listeners.forEach((listener) => listener(event))
   }

@@ -1,31 +1,26 @@
 import clsx from 'clsx'
 import { ChevronDown, Loader2, Play, Plus } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useRef } from 'react'
 
-import { LOCAL_AGENT_PROVIDERS } from '../../api/local-agent-providers'
 import { AgentProviderIcon } from '../../components/agent/panel/icons'
 import { relativeTimeFromNow } from '../../components/agent/panel/textUtils'
 import { Button } from '../../components/ui/button'
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '../../components/ui/menu'
 import { t } from '../../i18n'
 import { awayWord } from '../../lib/agentName'
-import { agentProvider } from '../../types/runtime'
 
-import { agentDisplayName, agentOffline, newAgentAction } from './agentPresentation'
+import { agentDisplayName, agentOffline } from './agentPresentation'
 import { accessHint, machineLine, seenFrom } from './boxPresentation'
 import { cliGroups } from './computerDetail'
-import { CustomAgentDialog } from './CustomAgentDialog'
-import { PreviewTag } from './PreviewTag'
 import { STATUS_DOT } from './runtimePresentation'
 
 import type { AgentDevice } from '../../api'
-import type { LocalAgentProvider } from '../../api/device-types'
 import type { RuntimeInstance } from '../../types/runtime'
 
 /** An agent's name, and why it is greyed out when it is. */
 function runtimeLabel(agent: RuntimeInstance) {
   if (agentOffline(agent)) return `${agentDisplayName(agent)} · ${awayWord(agent.local)}`
-  // Signed out after a sign-in, it stays in the list: its page is where it signs in again.
+  // Listed while signed out only when its sign-in was refused: its page is where it signs in again.
   if (agent.local?.signedIn === false) return `${agentDisplayName(agent)} · ${t('Sign in')}`
 
   return agentDisplayName(agent)
@@ -37,7 +32,7 @@ const runtimeDimmed = (agent: RuntimeInstance) =>
 /** How many CLIs' marks the button shows beside its count. */
 const STACK = 3
 
-/** The runtimes button and the + beside it: one quiet fill, so the two read as a pair. */
+/** The runtimes button and the Add account beside it: one quiet fill, so the two read as a pair. */
 const DESK_BUTTON =
   'flex items-center rounded-lg bg-state-selected text-main transition-colors hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-line-focus'
 
@@ -163,72 +158,34 @@ export function MachineLine({
   )
 }
 
-/** Add an agent to a machine, or sign in one it already has. */
-export function NewAgentMenu({
-  device,
-  agents,
+/** Opens Add account on this computer. */
+export function AddAccountButton({
+  computer,
   busy,
-  here,
-  onAdd,
+  onClick,
   text = false,
 }: {
-  device: AgentDevice
-  agents: RuntimeInstance[]
+  computer: string
   busy: boolean
-  /** This is the computer the app runs on. */
-  here: boolean
-  onAdd: (provider: LocalAgentProvider) => void
-  /** A "+ New runtime" link instead of the plus button. */
+  onClick: () => void
+  /** A link instead of a button on the desk. */
   text?: boolean
 }) {
-  const [customOpen, setCustomOpen] = useState(false)
-
-  // The custom ACP program is saved on this computer only, so only its own Desktop sets it.
   return (
-    <>
-      <Menu>
-        <MenuTrigger
-          aria-label={t('New runtime on {device}', { device: device.label })}
-          title={t('New runtime')}
-          render={
-            text ? (
-              <button type="button" className="text-[12px] font-medium text-link" />
-            ) : (
-              <button type="button" className={`justify-center ${DESK_BUTTON}`} />
-            )
-          }
-        >
-          {text ? `+ ${t('New runtime')}` : <Plus className="h-3.5 w-3.5" />}
-        </MenuTrigger>
-        <MenuContent align="start">
-          {LOCAL_AGENT_PROVIDERS.filter((provider) => provider !== 'custom').map((provider) => {
-            const action = newAgentAction(agents, provider)
-            const { label, preview } = agentProvider(provider)
-
-            return (
-              <MenuItem
-                key={provider}
-                disabled={busy}
-                icon={<AgentProviderIcon provider={provider} className="h-4 w-4" />}
-                onClick={() => onAdd(provider)}
-              >
-                {'create' in action ? label : t('Sign in to {provider}', { provider: label })}
-                {preview && <PreviewTag />}
-              </MenuItem>
-            )
-          })}
-          {here && (
-            <MenuItem
-              icon={<AgentProviderIcon provider="custom" className="h-4 w-4" />}
-              onClick={() => setCustomOpen(true)}
-            >
-              {t('Custom ACP')}
-            </MenuItem>
-          )}
-        </MenuContent>
-      </Menu>
-      {customOpen && <CustomAgentDialog onClose={() => setCustomOpen(false)} />}
-    </>
+    <button
+      type="button"
+      aria-label={t('Add account on {computer}', { computer })}
+      disabled={busy}
+      onClick={onClick}
+      className={
+        text
+          ? 'flex items-center gap-1 text-[12px] font-medium text-link'
+          : `gap-1 whitespace-nowrap px-2.5 text-[12px] font-medium ${DESK_BUTTON}`
+      }
+    >
+      <Plus aria-hidden className="h-3.5 w-3.5" />
+      {t('Add account')}
+    </button>
   )
 }
 

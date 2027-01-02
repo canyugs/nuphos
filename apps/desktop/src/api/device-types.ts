@@ -124,6 +124,8 @@ export type LocalRuntimeState = {
   connection?: 'online' | 'reconnecting' | 'superseded' | 'revoked'
   customProviders?: Partial<Record<CustomProviderAgent, CustomProviderSaved>>
   customAgent?: CustomAgentInput
+  /** Whether the owner may set it from another device. */
+  customAgentRemote?: boolean
   /** Each added OpenCode's own provider, by instance id. */
   instanceProviders?: Record<string, CustomProviderSaved>
   deviceId?: string
@@ -201,6 +203,8 @@ export type AgentDevice = {
   desktops?: { display: number; sessionId: string; title: string }[]
   desktopRuntimeId?: string // The viewer's own computer: the runtime id that opens its screen.
   app?: { version: string; update?: { version: string; ready: boolean } } // The viewer's other computer's Nuphos Desktop.
+  customAgentRemote?: boolean // The viewer's own computer: it lets them add a Custom ACP from here.
+  customProviders?: string[] // The agents on it whose custom provider can be set from here.
   outdated?: 'desktop' | 'cli' // Which Nuphos on it is older than the backend supports.
   /** Whether it updates itself when idle or reclaims memory under pressure; absent on older hosts. */
   autoInstall?: boolean
@@ -254,6 +258,16 @@ export type BoxUsageHistory = {
   from: string
   to: string
   points: { at: string; usedVcpus: number; limitVcpus: number | null }[]
+}
+
+/** A plan the billing service sells, in the app's language, smallest first. */
+export type BoxPlan = {
+  name: string
+  vcpus: number
+  usdPerMonth: number
+  recommended: boolean
+  example: string
+  perks: string[]
 }
 
 /** The billing service's read-only summary for the Billing section. */

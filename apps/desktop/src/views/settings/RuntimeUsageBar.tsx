@@ -6,6 +6,7 @@ import { t } from '../../i18n'
 import {
   formatResetsDuration,
   formatResetsIn,
+  modelQuota,
   mostConstrainedWindow,
   quotaDetailLines,
   quotaLeftPercent,
@@ -13,6 +14,7 @@ import {
   quotaSummary,
   quotaWindowLine,
   quotaWindowTone,
+  tightestQuotaRow,
 } from '../../lib/runtimeQuota'
 
 import { QUOTA_FILL_CLASS, QUOTA_LABEL_CLASS } from './runtimePresentation'
@@ -26,9 +28,19 @@ import type { ReactNode } from 'react'
  *  window's figures sit in the tooltip. In the composer chip (`chip`) the
  *  reset is the bare duration, and it is the first thing to go when the
  *  composer narrows, before the model chip drops its effort. Outside a
- *  container, as in the fallback pickers, it always shows. */
-export function RuntimeUsageBar({ quota, chip = false }: { quota?: RuntimeQuota; chip?: boolean }) {
-  const window = mostConstrainedWindow(quota)
+ *  container, as in the fallback pickers, it always shows. With a `model`, only the windows
+ *  it draws on count; the tooltip still has the rest. */
+export function RuntimeUsageBar({
+  quota,
+  model,
+  chip = false,
+}: {
+  quota?: RuntimeQuota
+  model?: string
+  chip?: boolean
+}) {
+  const drawn = modelQuota(quota, model)
+  const window = mostConstrainedWindow(drawn)
 
   if (!window) return null
   const reset = formatResetsIn(window.resetsAt)
@@ -36,13 +48,13 @@ export function RuntimeUsageBar({ quota, chip = false }: { quota?: RuntimeQuota;
   return (
     <UsageTooltip quota={quota}>
       {chip ? (
-        <ChipRows quota={quota} />
+        <ChipRows quota={drawn} />
       ) : (
         <span className="flex shrink-0 items-center gap-1.5">
           <QuotaBar
             window={window}
             label={t('Usage remaining')}
-            valueText={[quotaSummary(quota), reset].filter(Boolean).join(' · ') || undefined}
+            valueText={[quotaSummary(drawn), reset].filter(Boolean).join(' · ') || undefined}
             className="h-1.5 w-10 shrink-0"
           />
           <ResetsIn
@@ -59,21 +71,28 @@ export function RuntimeUsageBar({ quota, chip = false }: { quota?: RuntimeQuota;
   )
 }
 
-function UsageTooltip({
+/** Every window's figures beside what it wraps, on hover and on keyboard focus inside it. */
+export function UsageTooltip({
   quota,
+  side,
   triggerClassName,
   children,
 }: {
   quota?: RuntimeQuota
+  side?: 'right'
   triggerClassName?: string
   children: ReactNode
 }) {
+  const lines = quotaDetailLines(quota)
+
   return (
     <Tooltip
+      side={side}
+      disabled={lines.length === 0}
       triggerClassName={triggerClassName}
       content={
         <span className="flex flex-col gap-0.5">
-          {quotaDetailLines(quota).map((line) => (
+          {lines.map((line) => (
             <span key={line}>{line}</span>
           ))}
         </span>
@@ -90,9 +109,7 @@ function UsageTooltip({
  *  (about 110px) together need about 545px. A used-up window adds when it resets, in red. */
 function ChipRows({ quota }: { quota?: RuntimeQuota }) {
   const rows = quotaRows(quota)
-  const tightest = mostConstrainedWindow(
-    quota && { ...quota, windows: rows.map((row) => row.window) },
-  )
+  const tightest = tightestQuotaRow(quota)?.window
 
   return (
     <span className="flex shrink-0 items-center gap-1">
@@ -130,34 +147,20 @@ function ChipRows({ quota }: { quota?: RuntimeQuota }) {
   )
 }
 
-function columns(
-  rows: { scope?: string }[],
-  wide: boolean | undefined,
-  fluid: boolean | undefined,
-) {
-  if (fluid) return 'grid-cols-[minmax(0,max-content)_minmax(1.5rem,1fr)_auto_max-content]'
-
-  return (wide ?? rows.some((row) => row.scope))
-    ? 'grid-cols-[7rem_4rem_4ch_4rem]'
-    : 'grid-cols-[2.5rem_4rem_4ch_4.5rem]'
-}
-
-/** A runtime's usage as one line per window: name, gauge, share left and when it resets. Columns
- *  are fixed so the gauges of runtimes stacked in a menu end at the same x; `fluid`, for a box
- *  of unknown width, lets the gauge give way first, then the names. */
+/** A runtime's usage as one line per window: name, gauge, share left and when it resets. It
+ *  fills a box of unknown width: the gauge gives way first, then the names, never the reset. */
 export function RuntimeUsageRows({
   quota,
-  wide,
-  fluid,
+  model,
   inline,
 }: {
   quota?: RuntimeQuota
-  wide?: boolean
-  fluid?: boolean
+  /** The model it answers with, once known: only the windows it draws on get a line. */
+  model?: string
   /** The windows side by side, each a name, a gauge and the share left; the tooltip has the rest. */
   inline?: boolean
 }) {
-  const rows = quotaRows(quota)
+  const rows = quotaRows(modelQuota(quota, model))
 
   if (rows.length === 0) return inline ? <span className="text-tertiary">—</span> : null
   if (inline)
@@ -183,11 +186,9 @@ export function RuntimeUsageRows({
     )
 
   return (
-    // Fluid, the tooltip's wrapper and the grid fill the box, or the gauge stays at its floor.
-    <UsageTooltip quota={quota} triggerClassName={fluid ? 'w-full min-w-0' : undefined}>
-      <span
-        className={`grid ${columns(rows, wide, fluid)} ${fluid ? 'min-w-0 flex-1 ' : ''}items-center gap-x-2 gap-y-1 text-xs tabular-nums`}
-      >
+    // The tooltip's wrapper and the grid fill the box, or the gauge stays at its floor.
+    <UsageTooltip quota={quota} triggerClassName="w-full min-w-0">
+      <span className="grid min-w-0 flex-1 grid-cols-[minmax(0,max-content)_minmax(1.5rem,1fr)_auto_max-content] items-center gap-x-2 gap-y-1 text-xs tabular-nums">
         {rows.map(({ name, window }) => {
           const tone = quotaWindowTone(window)
           const duration = formatResetsDuration(window.resetsAt)

@@ -47,10 +47,11 @@ import { setupTeamMcpServerIndexes } from '@/lib/mcp/team-servers'
 import { setupNativeAuthIndexes } from '@/lib/native-auth'
 import { logEvent } from '@/lib/observability'
 import { setupPushDeviceIndexes } from '@/lib/push/devices'
+import { setupSealedCopyIndexes } from '@/lib/older-text'
 import { setupLiveActivityIndexes } from '@/lib/push/live-activity-store'
 import { setupSlackAgentIndexes } from '@/lib/slack/agent-bot'
 import { setupVaultIndexes } from '@/lib/vault'
-import { setupVaultTeamIndexes } from '@/lib/vault-team'
+import { setupVaultTeamIndexes } from '@/lib/vault-team-store'
 import { setupVoiceCallIndexes } from '@/lib/voice-calls'
 import { setupWebhookIndexes } from '@/lib/webhooks/store'
 import { setupTelegramIndexes } from '@/lib/telegram/store'
@@ -99,6 +100,7 @@ export async function setupIndexes(): Promise<void> {
     ['email-otp', setupEmailOtpIndexes],
     ['vault', setupVaultIndexes],
     ['vault-team', setupVaultTeamIndexes],
+    ['sealed-copies', setupSealedCopyIndexes],
     ['token-revocation', setupTokenRevocationIndexes],
     ['password-login', setupPasswordIndexes],
     ['download-link-email', setupDownloadLinkEmailIndexes],

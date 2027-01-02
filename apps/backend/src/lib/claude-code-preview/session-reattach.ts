@@ -12,9 +12,10 @@ import { notifyLiveActivities } from '@/lib/push/live-activities'
 
 import { registry, sessionsByConversation } from './agent-chat-registry'
 import { invokeUpdateHandler, observeAutonomousUpdates } from './autonomous-session-observer'
-import { markBackgroundWorkLost } from './background-work'
+import { markBackgroundWorkLost, noteLostInnerSession } from './background-work'
 import { publishLostSessionHandoff } from './runtime-handoff-store'
 import { forgetRuntimeState, holdRuntimeState } from './runtime-state-store'
+import { storedRuntime } from './session-context'
 import { claimSession, holdSession } from './session-holder'
 import { releaseSession } from './session-release'
 import { closeAutonomousTranscript, RUNTIME_CWD, sessionWorking } from './team-openab-runtime'
@@ -137,12 +138,14 @@ export async function resumeSessionOn(
   let result: { alive: boolean }
 
   try {
+    const runtime = await storedRuntime(session)
+
     result = await client.loadSession(
       session.openabSessionId,
       RUNTIME_CWD,
       session.mcpServers,
       session.systemPrompt,
-      session.runtime,
+      runtime,
     )
   } catch (error) {
     if (session.client === client) {
@@ -158,7 +161,7 @@ export async function resumeSessionOn(
       session_id: session.conversationId,
       openab_session_id: session.openabSessionId,
     })
-    await markBackgroundWorkLost(session, 'session_lost')
+    await noteLostInnerSession(session)
   }
 
   return result

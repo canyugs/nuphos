@@ -174,6 +174,46 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Board runners on MongoDB', () =>
     expect(jobs).toHaveLength(0)
   })
 
+  test('a script that embeds a password is refused', async () => {
+    const board = await createBoard()
+    const refused = await request('POST', `${board}/runners`, {
+      code: "emit('postgres://admin:hunter2secret@db.example.test/app')",
+    })
+
+    expect(refused.status).toBe(400)
+    expect(await refused.text()).toContain('panel_code_has_key')
+  })
+
+  test('saving a runner drops credentials its author does not have, on create and edit', async () => {
+    const board = await createBoard()
+    const selection = () => ({ awsRoleIds: [new ObjectId().toHexString()] })
+    const runner = await createRunner(board, { code: 'emit({})', credentialAccess: selection() })
+    const _id = new ObjectId(board.split('/').at(-1))
+    const stored = async () => (await boards().findOne({ _id }))?.runners?.[0]?.credentialAccess
+
+    expect((await stored())?.awsRoleIds).toEqual([])
+    const patched = await request('PATCH', `${board}/runners/${runner.id}`, {
+      credentialAccess: selection(),
+    })
+
+    expect(patched.status).toBe(200)
+    expect((await stored())?.awsRoleIds).toEqual([])
+  })
+
+  test('an edit that embeds a password is refused and changes nothing', async () => {
+    const board = await createBoard()
+    const runner = await createRunner(board)
+    const refused = await request('PATCH', `${board}/runners/${runner.id}`, {
+      code: "emit('postgres://admin:hunter2secret@db.example.test/app')",
+    })
+
+    expect(refused.status).toBe(400)
+    expect(await refused.text()).toContain('panel_code_has_key')
+    await expect(
+      (await request('GET', `${board}/runners/${runner.id}`)).json(),
+    ).resolves.toMatchObject({ code: runner.code })
+  })
+
   test('a run writes what the script emits into its item, as the runner author', async () => {
     const board = await createBoard()
     const runner = await createRunner(board)
@@ -363,6 +403,51 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Board runners on MongoDB', () =>
     expect(jobs).toHaveLength(0)
   })
 
+  test('a runner follows who may edit its board, and its scripts still take a write role', async () => {
+    const board = await createBoard()
+    const runner = await createRunner(board)
+    const grants = (access: string) => ({
+      visibility: 'members',
+      members: [ADMIN, VIEWER].map((user) => ({ userId: user.toHexString(), access })),
+    })
+    const start = (actor = EDITOR) =>
+      request('POST', `${board}/runners/${runner.id}/run`, undefined, actor)
+
+    // A member the board names with view sees the runner, not its script, and cannot run it.
+    expect((await request('PATCH', board, grants('view'))).status).toBe(200)
+    const listed = await request('GET', `${board}/runners`, undefined, ADMIN)
+
+    await expect(listed.json()).resolves.toMatchObject({ runners: [{ id: runner.id, code: '' }] })
+    expect((await start(ADMIN)).status).toBe(403)
+    // Edit is capped at the team role: a Viewer changes neither the items nor the scripts.
+    expect((await request('PATCH', board, grants('edit'))).status).toBe(200)
+    expect((await request('POST', `${board}/items`, { data: {} }, VIEWER)).status).toBe(403)
+    for (const [method, url, body] of [
+      ['POST', `${board}/runners`, { code: 'emit(1)' }],
+      ['PATCH', `${board}/runners/${runner.id}`, { cadence: null }],
+      ['POST', `${board}/runners/${runner.id}/run`, undefined],
+      ['DELETE', `${board}/runners/${runner.id}`, undefined],
+    ] as const) {
+      expect((await request(method, url, body, VIEWER)).status).toBe(403)
+    }
+    expect((await start(ADMIN)).status).toBe(202)
+    await settled(board)
+    expect(jobs).toHaveLength(1)
+    // The script runs as its author, so it stops once they can no longer edit the board.
+    await boards().updateOne(
+      { 'runners.id': runner.id },
+      { $set: { 'runners.$.authoredBy': ADMIN.toHexString() } },
+    )
+    expect((await request('PATCH', board, { visibility: 'private' })).status).toBe(200)
+    expect((await start(ADMIN)).status).toBe(404)
+    expect((await start()).status).toBe(202)
+    await settled(board)
+    expect((await item(board, runner.id)).data).toMatchObject({
+      error: { kind: 'author_unavailable' },
+    })
+    expect(jobs).toHaveLength(1)
+  })
+
   test('one run at a time, and a deleted item comes back on the next run', async () => {
     const board = await createBoard()
     const runner = await createRunner(board)
@@ -452,12 +537,12 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('Board runners on MongoDB', () =>
 
     expect(((await patched.json()) as Runner).nextRunAt).toBeNull()
   })
-  test('a Board holds at most 20 runners and 200 items, and a full Board drops a deleted item', async () => {
+  test('a Board holds at most 25 runners and 200 items, and a full Board drops a deleted item', async () => {
     const board = await createBoard()
     const _id = new ObjectId(board.split('/').at(-1))
     const runner = await createRunner(board)
 
-    for (let i = 1; i < 20; i++) await createRunner(board)
+    for (let i = 1; i < 25; i++) await createRunner(board)
     const tooMany = await request('POST', `${board}/runners`, { code: 'emit({})' })
 
     expect(tooMany.status).toBe(409)

@@ -2,11 +2,15 @@
 // only on a server that offers it, behind the backup gate and with no chat bridge, and once on it
 // stays on and connects none.
 // Runs when TEST_MONGODB_URI is set, with MONGODB_URI pointing at the same server.
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { Hono } from 'hono'
 import { ObjectId } from 'mongodb'
 
 import { config } from '@/config'
+import { agentConversations } from '@/lib/agent/db/shared'
+import { tunnelBus } from '@/lib/agent/devices/local-runtime/bus'
+import { holderChannel } from '@/lib/agent/devices/local-runtime/protocol'
+import { agentDevices } from '@/lib/agent/devices/store'
 import { closeDb, connectDb } from '@/lib/db'
 import { errorHandler } from '@/lib/errors'
 import { teams } from '@/lib/identity/shared'
@@ -17,9 +21,11 @@ import {
   withBridgesAllowed,
 } from '@/lib/team-encryption'
 import { telegramBots } from '@/lib/telegram/store'
+import { useStorage } from '@/lib/test/doubles/storage'
 import { addVaultDevice, devices } from '@/lib/vault'
 import { approveTeamRecipient, requestTeamKey, rotateTeamKey } from '@/lib/vault-team'
 import { requireTeamMember } from '@/middleware/auth'
+import { fileTransferGroups, fileTransferItems } from '@/models'
 import { teamByosBindings } from '@/models/team'
 
 import { persistDiscordBinding } from '../discord-app'
@@ -52,6 +58,26 @@ registerTeamEncryptionRoutes(scoped)
 app.route('/teams/:teamId', scoped)
 app.onError(errorHandler)
 
+/** The objects in the temporary file store. */
+const stored = new Set<string>()
+
+useStorage({
+  getStorageProvider: () => ({
+    deleteObject: async ({ key }: { key: string }) => stored.delete(key),
+  }),
+})
+
+async function storeFile(teamId: ObjectId): Promise<ObjectId> {
+  const groupId = new ObjectId()
+  const objectKey = groupId.toHexString()
+
+  await fileTransferGroups().insertOne({ _id: groupId, teamId, status: 'ready' } as never)
+  await fileTransferItems().insertOne({ groupId, teamId, objectKey, status: 'ready' } as never)
+  stored.add(objectKey)
+
+  return groupId
+}
+
 const enable = (actor: ObjectId) =>
   app.request(`/teams/${TEAM.toHexString()}/encryption`, {
     method: 'POST',
@@ -68,6 +94,8 @@ async function device() {
 }
 
 describe.skipIf(!process.env.TEST_MONGODB_URI)('team encryption on MongoDB', () => {
+  let first = ''
+
   beforeAll(async () => {
     await connectDb()
     offered(true)
@@ -84,7 +112,7 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('team encryption on MongoDB', () 
       createdAt: now,
       updatedAt: now,
     } as never)
-    const first = await device()
+    first = await device()
 
     await rotateTeamKey(TEAM.toHexString(), ADMIN.toHexString(), true, 1, [
       { recipientId: first, wrapped: 'a1' },
@@ -113,6 +141,21 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('team encryption on MongoDB', () 
     await approveTeamRecipient(TEAM.toHexString(), ADMIN.toHexString(), second, [
       { version: 1, wrapped: 'a2' },
     ])
+    // A version an older app made has no link, so one has to be made that does.
+    const unlinked = await enable(ADMIN)
+
+    expect(unlinked.status).toBe(409)
+    expect(((await unlinked.json()) as { error: { code: string } }).error.code).toBe(
+      'vault_team_key_unlinked',
+    )
+    await rotateTeamKey(
+      TEAM.toHexString(),
+      ADMIN.toHexString(),
+      true,
+      2,
+      [first, second].map((recipientId) => ({ recipientId, wrapped: 'b', holder: 'h' })),
+      { link: 'l' },
+    )
     // A chat bridge posts plaintext to a third party: it is disconnected first.
     const bot = await telegramBots().insertOne({ teamId: TEAM.toHexString() } as never)
     const bridged = await enable(ADMIN)
@@ -140,7 +183,42 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('team encryption on MongoDB', () 
     )
     expect((await teams().findOne({ _id: TEAM }))?.encryption).toBeUndefined()
     offered(true)
+    const teamIds = [TEAM.toHexString(), new ObjectId().toHexString()]
+
+    await agentConversations().insertMany(
+      teamIds.map((teamId) => ({ sessionId: teamId, teamId, forgottenFailure: 'boom' }) as never),
+    )
+    const files = [await storeFile(TEAM), await storeFile(TEAM)]
+    const elsewhere = await storeFile(new ObjectId())
+
+    // Every computer the team may use is told what to close, and one that cannot be told stops
+    // nothing: an editor's own, a Box whose creator left, and one shared by someone outside.
+    const teamId = TEAM.toHexString()
+    const computers = [
+      { userId: EDITOR.toHexString(), deviceId: 'own' },
+      { userId: 'left', deviceId: 'box', box: { provider: 'instabox', teamId } },
+      { userId: 'outside', deviceId: 'shared', access: [{ teamId }] },
+      { userId: 'outside', deviceId: 'unreachable', access: [{ teamId }] },
+      { userId: 'outside', deviceId: 'elsewhere', access: [{ teamId: teamIds[1] }] },
+    ]
+
+    await agentDevices().insertMany(computers as never)
+    const told: unknown[] = []
+    const publish = spyOn(tunnelBus(), 'publish').mockImplementation((channel, raw) => {
+      if (channel.endsWith('unreachable')) return Promise.reject(new Error('bus down'))
+      told.push([channel, JSON.parse(raw)])
+
+      return Promise.resolve(1)
+    })
     const response = await enable(ADMIN)
+
+    publish.mockRestore()
+    await agentDevices().deleteMany({ deviceId: { $in: computers.map((c) => c.deviceId) } })
+    expect(told).toEqual(
+      computers
+        .slice(0, 3)
+        .map((c) => [holderChannel(c.userId, c.deviceId), { t: 'revoke-actor', teamId }]),
+    )
     const body = (await response.json()) as {
       encryption: { state: string; since: string }
       capabilities: TeamCapabilities
@@ -157,6 +235,26 @@ describe.skipIf(!process.env.TEST_MONGODB_URI)('team encryption on MongoDB', () 
       channelBridges: false,
       plaintextTurns: false,
     })
+
+    // Its stored turn reasons are cleared, and another team's are not.
+    const kept = await agentConversations()
+      .find({ sessionId: { $in: teamIds } })
+      .sort({ sessionId: 1 })
+      .toArray()
+
+    expect(kept.filter((row) => row.forgottenFailure).map((row) => row.teamId)).toEqual([
+      teamIds[1]!,
+    ])
+    await agentConversations().deleteMany({ sessionId: { $in: teamIds } })
+
+    // The files it had stored are gone, and another team's are not.
+    const left = { $in: [...files, elsewhere] }
+
+    expect([...stored]).toEqual([elsewhere.toHexString()])
+    expect(await fileTransferItems().distinct('groupId', { groupId: left })).toEqual([elsewhere])
+    expect(await fileTransferGroups().distinct('_id', { _id: left })).toEqual([elsewhere])
+    await fileTransferItems().deleteMany({ groupId: elsewhere })
+    await fileTransferGroups().deleteOne({ _id: elsewhere })
 
     // Asking again changes nothing.
     const again = (await (await enable(ADMIN)).json()) as typeof body

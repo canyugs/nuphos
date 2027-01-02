@@ -4,13 +4,14 @@ import { AgentProviderIcon } from '../../components/agent/panel/icons'
 import { Modal } from '../../components/Modal'
 import { useRuntimeQuotas } from '../../hooks/useRuntimeQuotas'
 import { t } from '../../i18n'
+import { signedOutHere } from '../../lib/agentName'
 import { agentProvider } from '../../types/runtime'
 
 import { agentName } from './agentPresentation'
 import { DeskArt } from './BoxDesk'
 import { deskModel } from './boxDeskModel'
 import { clock, deskReadings } from './boxMetricsPresentation'
-import { NewAgentMenu } from './BoxParts'
+import { AddAccountButton } from './BoxParts'
 import { machineLine } from './boxPresentation'
 import { accountState, cliGroups } from './computerDetail'
 import { PreviewTag } from './PreviewTag'
@@ -18,7 +19,6 @@ import { STATUS_DOT } from './runtimePresentation'
 import { RuntimeUsageRows } from './RuntimeUsageBar'
 
 import type { AgentDevice } from '../../api'
-import type { LocalAgentProvider } from '../../api/device-types'
 import type { RuntimeInstance, RuntimeQuota } from '../../types/runtime'
 import type { MetricsStatus } from './boxMetricsPresentation'
 import type { ReactNode } from 'react'
@@ -176,7 +176,6 @@ export function ComputerDetailDialog({
   update,
   status,
   busy,
-  here,
   onAdd,
   onSelect,
   onSignIn,
@@ -193,14 +192,14 @@ export function ComputerDetailDialog({
   /** Whether it is reachable, beside the close button. */
   status?: ReactNode
   busy: boolean
-  /** This is the computer the app runs on. */
-  here: boolean
-  onAdd: (provider: LocalAgentProvider) => void
+  onAdd: () => void
   onSelect: (runtimeId: string) => void
   onSignIn?: (runtimeId: string) => void
   onClose: () => void
 }) {
-  const groups = cliGroups(agents)
+  // Add account still has the signed-out ones, to sign in again.
+  const listed = agents.filter((agent) => !signedOutHere(agent))
+  const groups = cliGroups(listed)
   const quotas = useRuntimeQuotas(teamId)
 
   return (
@@ -219,26 +218,19 @@ export function ComputerDetailDialog({
       <div className="flex items-baseline justify-between px-6 pb-1.5 pt-4">
         <h3 className="text-[13px] font-medium text-main">{t('Runtimes')}</h3>
         <div className="flex items-baseline gap-4 text-[12px] text-tertiary">
-          {agents.length > 0 && (
+          {listed.length > 0 && (
             <span>
               {groups.length === 1 ? t('1 CLI') : t('{n} CLIs', { n: String(groups.length) })}
               {' · '}
-              {agents.length === 1
+              {listed.length === 1
                 ? t('1 account')
-                : t('{n} accounts', { n: String(agents.length) })}
+                : t('{n} accounts', { n: String(listed.length) })}
             </span>
           )}
-          <NewAgentMenu
-            text
-            device={device}
-            agents={agents}
-            busy={busy}
-            here={here}
-            onAdd={onAdd}
-          />
+          <AddAccountButton text computer={device.label} busy={busy} onClick={onAdd} />
         </div>
       </div>
-      {agents.length === 0 ? (
+      {listed.length === 0 ? (
         <p className="px-6 pb-5 text-[12.5px] text-tertiary">{t('No runtimes yet.')}</p>
       ) : (
         <div className="pb-2.5">

@@ -1,6 +1,6 @@
-import { objectBox } from '../schema'
+import { insideSection, objectBox } from '../schema'
 
-import type { DesignFrame, DesignObject, DesignPage } from '../schema'
+import type { Design, DesignFrame, DesignObject, DesignPage, DesignSection } from '../schema'
 
 export const PRIMARY = 'rgb(var(--color-action-primary))'
 
@@ -63,6 +63,14 @@ export function downloadHtml(title: string, html: string) {
   setTimeout(() => URL.revokeObjectURL(url), 30_000)
 }
 
+export function downloadFrame(design: Design, id: string) {
+  const frame = design.pages
+    .flatMap((p) => p.objects)
+    .find((o): o is DesignFrame => o.id === id && o.type === 'frame')
+
+  if (frame) downloadHtml(frame.title, frame.html)
+}
+
 export function decodeText(text: string): string {
   return text
     .replace(/&amp;/g, '&')
@@ -77,4 +85,19 @@ export function firstFrame(page: DesignPage): DesignFrame | undefined {
   return page.objects
     .filter((o): o is DesignFrame => o.type === 'frame')
     .sort((a, b) => a.y - b.y || a.x - b.x)[0]
+}
+
+/** What sits inside these sections, apart from the ids that are moving by themselves. */
+export function contentsOf(
+  page: DesignPage,
+  sectionIds: ReadonlySet<string>,
+  moving: ReadonlySet<string>,
+): DesignObject[] {
+  const sections = page.objects.filter(
+    (o): o is DesignSection => o.type === 'section' && sectionIds.has(o.id),
+  )
+
+  return page.objects.filter(
+    (o) => !moving.has(o.id) && sections.some((section) => insideSection(o, section)),
+  )
 }

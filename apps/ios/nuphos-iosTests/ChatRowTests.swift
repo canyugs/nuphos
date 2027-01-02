@@ -443,15 +443,15 @@ enum ChatRowTests {
     @MainActor private static func showsTheReasonOnlyOnTheFailedBubble() {
         let session = ChatSession(token: "token", teamId: "team", sessionId: "unsent")
         session.seedErrorForTesting("The network connection was lost.")
-        session.failedSubmission = ComposerSubmission(text: "Deploy the API", attachments: [])
+        session.unsent = [ComposerSubmission(text: "Deploy the API", attachments: [])]
         // The bubble carries the reason, so no second error line repeats it.
         let unsent = ChatRow.rows(for: session)
-        #expect(unsent.contains(.failed))
+        #expect(unsent.contains(.failed(error: "The network connection was lost.")))
         #expect(!unsent.contains { if case .hint(id: "error", _, _) = $0 { true } else { false } })
         // Without an unsent message the error still shows as its own line.
-        session.failedSubmission = nil
+        session.unsent = []
         let shown = ChatRow.rows(for: session)
-        #expect(!shown.contains(.failed))
+        #expect(!shown.contains { if case .failed = $0 { true } else { false } })
         #expect(shown.contains(.hint(id: "error", text: "The network connection was lost.", isError: true)))
     }
 
@@ -465,6 +465,20 @@ enum ChatRowTests {
         #expect(ChatRow.rows(for: session, presence: presence).contains(why))
         session.seedErrorForTesting(AgentChatAPI.Conflict.runtimeOffline.localizedDescription)
         #expect(ChatRow.rows(for: session, presence: presence).contains(why))
+    }
+
+    /// An end-to-end encrypted team's call holds a chart's rows as one text.
+    @Test static func aChartDrawsWithItsRowsAsOneText() {
+        func card(_ data: JSONValue) -> ToolCard? {
+            var call = ChatPart.ToolPart(toolCallId: "c", toolName: "render_chart", isDynamic: true, state: .outputAvailable)
+            call.input = .object(["type": .string("bar"), "title": .string("Trip"), "xKey": .string("item"), "data": data,
+                                  "series": .array([.object(["key": .string("eur")])])])
+            return ToolCard(call)
+        }
+        let text = #"[{"item":"Hotel","eur":240}]"#
+
+        #expect(card(.string(text)) != nil)
+        #expect(card(.string(text)) == JSONValue.parse(text).flatMap(card))
     }
 
     @MainActor private static func keepsAnIntegrationQuestionAsItsOwnRow() {

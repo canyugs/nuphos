@@ -9,6 +9,7 @@ import { addChannelAgent, removeChannelAgent } from '@/lib/agent/db/channels'
 import { requireRuntimeInstance } from '@/lib/claude-code-preview/runtime-catalog'
 import { isOpenAbProvider } from '@/lib/claude-code-preview/runtime-provider'
 import { AppError } from '@/lib/errors'
+import { teamCapabilities } from '@/lib/team-encryption'
 
 import { ImportScheduleFailure } from './batch'
 import { saveAvatar, saveFacts, saveSkills } from './bot-parts'
@@ -22,9 +23,17 @@ import { ImportUndo, removeImportedConversation } from './undo'
 import type { BotBundleArchive } from './archive'
 import type { ImportBatch, ImportItem, ImportOperations, ImportOwner } from './batch'
 import type { ImportedBot, ImportedChat } from './manifest'
+import type { StartMode } from '../auto-mode/start-mode'
 import type { CreatedTrigger } from '@/lib/agent/message-created-triggers'
 
 export async function checkImportDestination(owner: ImportOwner) {
+  // The server writes what an export says, and such a team's names and instructions are sealed on a device.
+  if (!(await teamCapabilities(owner.teamId)).serverTitles)
+    throw new AppError(
+      409,
+      'team_end_to_end_encrypted',
+      'Importing Bots is off in an end-to-end encrypted team',
+    )
   const runtime = await requireRuntimeInstance(owner.teamId, owner.runtimeId, owner.userId)
 
   // A Bot is only recorded against its runtime, so one that is paused or offline takes it too;
@@ -117,6 +126,8 @@ export function importOperations(
   batch: ImportBatch,
   archive: BotBundleArchive,
   save: ImportOperations['save'],
+  /** The mode its Bots start in. */
+  mode: StartMode,
 ): ImportOperations {
   return {
     checkAccess: async (owner) => {
@@ -125,7 +136,7 @@ export function importOperations(
     save,
     bot: (source, item, enable) =>
       ImportUndo.around(item.sessionId, (undo) =>
-        applyBot({ batch, archive, save, undo }, source, item, enable),
+        applyBot({ batch, archive, save, mode, undo }, source, item, enable),
       ),
     chat: (source, item, members, lead, enable) =>
       ImportUndo.around(item.sessionId, (undo) =>
@@ -138,11 +149,12 @@ type Apply = {
   batch: ImportBatch
   archive: BotBundleArchive
   save: ImportOperations['save']
+  mode: StartMode
   undo: ImportUndo
 }
 
 async function applyBot(
-  { batch, archive, save, undo }: Apply,
+  { batch, archive, save, mode, undo }: Apply,
   source: ImportedBot,
   item: ImportItem,
   enable: boolean,
@@ -153,11 +165,10 @@ async function applyBot(
 
   if (!existing) {
     undo.add(() => removeImportedConversation(batch, item.sessionId))
-    // Every imported Bot starts with Full Access off; its owner turns it on in the Bot.
     await createBot(
       batch.userId,
       batch.teamId,
-      'ask',
+      mode,
       {
         source: { via: 'bot_import' },
         title: source.name,

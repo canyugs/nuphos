@@ -152,7 +152,8 @@ struct TeamBoardsPage: View {
         .refreshable { await boards.refresh() }
         .accessibilityIdentifier("boards.list")
         .onChange(of: wide ? boards.selectedId == nil : false, initial: true) { _, empty in
-            if empty {
+            // Read again: a Board link may have selected its Board since this was noted.
+            if empty, boards.selectedId == nil {
                 boards.selectedId = pinned.first?.id ?? firstBoard(in: entries)?.id
             }
         }
@@ -260,7 +261,7 @@ struct TeamBoardsPage: View {
         .listRowSeparator(.hidden)
         .accessibilityIdentifier("\(identifierPrefix).\(board.id)")
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            if canEdit {
+            if TeamBoardSummary.canEdit(access: board.access, teamWriter: canEdit) {
                 Button {
                     Task { await boards.togglePin(board) }
                 } label: {
@@ -270,7 +271,7 @@ struct TeamBoardsPage: View {
             }
         }
         .contextMenu {
-            if canEdit {
+            if TeamBoardSummary.canEdit(access: board.access, teamWriter: canEdit) {
                 Button {
                     Task { await boards.togglePin(board) }
                 } label: {

@@ -1,7 +1,7 @@
 import { Dialog } from '@base-ui/react/dialog'
 import clsx from 'clsx'
 import { Check, Copy, Minus, Plus, X } from 'lucide-react'
-import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 
 import { t } from '../../../i18n'
 import { historyShortcut } from '../../../lib/historyShortcut'
@@ -105,7 +105,7 @@ type ViewportProps = {
 }
 
 function DiagramViewport({ diagram, svg, theme, zoom, onClose }: ViewportProps) {
-  const { view, scale, attachViewport, handleViewportKey } = zoom
+  const { size, view, scale, enlarged, attachViewport } = zoom
   const [dragging, setDragging] = useState(false)
   const dragOrigin = useRef<{ x: number; y: number; left: number; top: number } | null>(null)
   const dragged = useRef(false)
@@ -119,7 +119,6 @@ function DiagramViewport({ diagram, svg, theme, zoom, onClose }: ViewportProps) 
       top: event.currentTarget.scrollTop,
     }
     dragged.current = false
-    event.currentTarget.focus()
   }
 
   const moveDrag = (event: PointerEvent<HTMLDivElement>) => {
@@ -153,15 +152,15 @@ function DiagramViewport({ diagram, svg, theme, zoom, onClose }: ViewportProps) 
   return (
     <div
       ref={attachViewport}
-      role="region"
-      aria-label={t('Mermaid diagram')}
       data-testid="mermaid-lightbox-viewport"
-      tabIndex={0}
-      className="h-full w-full overflow-auto overscroll-contain outline-none"
+      // Keeps Chromium from making the scroller a tab stop of its own once its content overflows.
+      tabIndex={-1}
+      // Fit has nothing to scroll, and a scrollbar there would shrink the size Fit is measured from.
+      className={clsx(
+        'h-full w-full overscroll-contain outline-none',
+        enlarged ? 'overflow-auto' : 'overflow-hidden',
+      )}
       style={{ touchAction: 'none', cursor: dragging ? 'grabbing' : 'grab' }}
-      onKeyDown={(event) => {
-        if (event.target === event.currentTarget && handleViewportKey(event)) event.preventDefault()
-      }}
       onPointerDown={startDrag}
       onPointerMove={moveDrag}
       onPointerUp={endDrag}
@@ -172,13 +171,13 @@ function DiagramViewport({ diagram, svg, theme, zoom, onClose }: ViewportProps) 
       }}
     >
       <div
-        className="grid place-items-center p-6"
+        className="grid place-items-center"
         onClick={(event) => {
           if (!dragged.current && event.target === event.currentTarget) onClose()
         }}
         style={{
-          minWidth: Math.max(view.width, canvasWidth + 48),
-          minHeight: Math.max(view.height, canvasHeight + 48),
+          minWidth: Math.max(view.width, size.width * scale),
+          minHeight: Math.max(view.height, size.height * scale),
         }}
       >
         <div
@@ -205,6 +204,15 @@ type LightboxProps = {
 
 export function MermaidLightbox({ diagram, source, theme, idSuffix, onClose }: LightboxProps) {
   const setToastTarget = useContext(ToastPortalTarget)
+  // Focus rests on the dialog, so no ring frames the diagram however the viewer opened.
+  const popup = useRef<HTMLDivElement | null>(null)
+  const attachPopup = useCallback(
+    (element: HTMLDivElement | null) => {
+      popup.current = element
+      setToastTarget?.(element)
+    },
+    [setToastTarget],
+  )
   const [copied, setCopied] = useState(false)
   const copyTimer = useRef<number | undefined>(undefined)
 
@@ -254,7 +262,8 @@ export function MermaidLightbox({ diagram, source, theme, idSuffix, onClose }: L
         <Dialog.Popup
           aria-label={t('Mermaid diagram')}
           data-testid="mermaid-lightbox"
-          ref={setToastTarget}
+          ref={attachPopup}
+          initialFocus={popup}
           onKeyDown={handlePopupKey}
           onMouseDown={(event) => event.button === BACK_BUTTON && event.preventDefault()}
           onMouseUp={(event) => {

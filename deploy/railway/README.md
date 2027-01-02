@@ -42,9 +42,8 @@ password in the environment does not rotate the password in an existing database
 The backend JWT secret must also remain stable.
 
 Voice is optional and off by default. `GEMINI_API_KEY` turns on live voice calls
-in Desktop, the iOS app and the Android app (Google bills the key's project),
-with `VOICE_CALL_MONTHLY_MINUTES` capping each team's minutes a month (unset is
-unlimited). `OPENAI_API_KEY` turns on voice input in the mobile apps (OpenAI
+in Desktop, the iOS app and the Android app (Google bills the key's project).
+`OPENAI_API_KEY` turns on voice input in the mobile apps (OpenAI
 bills the key's account). Uncomment the ones you want in `.env` before planning.
 
 Remote desktops over WebRTC are optional too. A computer's desktop reaches its
@@ -82,6 +81,14 @@ agent still drops to UID 1000.
 Wait for `https://<API_DOMAIN>/health/ready` to return 200. Services restart automatically if backend startup races Mongo initialization. Confirm
 `/health/redis` reports disabled. In Nuphos Desktop select **Self-hosted? Set API
 endpoint**, enter the backend HTTPS origin, sign in by email, and create a team.
+
+## File storage
+
+The storage service deletes files sent in chats, stored under `transfers/` in the
+`nuphos-file-transfers` bucket, once they are older than a day. After you redeploy
+a project without this rule, files of that age that are already there are deleted
+too. Every start of the service replaces all lifecycle rules of that bucket, so
+rules you added to it yourself are lost.
 
 ## Client IP
 

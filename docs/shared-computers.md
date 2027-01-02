@@ -78,6 +78,7 @@ Someone with `use` sees only the records, in the team they ask from, that they
 started or that ran in their own conversations. Records include the
 requesting participant, conversation owner and title, session, source, command
 summary, timestamps and outcome. They do not grant access to the full transcript.
+In an end-to-end encrypted team a record has no command summary.
 
 Device-operation records have a 90-day retention policy, enforced by a backend
 TTL index; expired records can remain until its next cleanup. Command summaries
@@ -96,6 +97,11 @@ These records are not a tamper-proof or complete security log.
 When someone loses access, or a computer or team is removed, Nuphos also cancels
 the affected conversations' turns, including a turn still being prepared. This
 is best effort too.
+
+A sign-in made through Nuphos ends when the person who made it can no longer use
+the computer, and other people's sign-ins stay. A login made directly on the
+computer, for example in a terminal, is not recorded under anyone, so sign it
+out there when that person leaves.
 
 Removing a grant prevents subsequent authorized access and attempts to close
 existing streams. Already dispatched one-shot commands may finish, and stream

@@ -27,6 +27,8 @@ data class CredentialCatalog(
         val detail: String?,
         // A computer that is offline or has local exec off; listed only while selected, so it can be unticked.
         val unavailable: Boolean = false,
+        // The member's own account its provider now refuses, until they sign in to it again.
+        val refused: Boolean = false,
     ) {
         /** One of [EXPLICIT_OPT_IN_PERSONAL_PROVIDERS]: it can be ticked, but only by hand. */
         val explicitOptIn: Boolean
@@ -40,6 +42,10 @@ data class CredentialCatalog(
 
     val isEmpty: Boolean get() = sections.isEmpty()
     val allItems: List<Item> get() = sections.flatMap { it.items }
+
+    /** The member's own providers with an account that still works. */
+    val connectedPersonal: Set<String>
+        get() = allItems.filter { it.provider.selectionKey == "personalCredentialIds" && !it.refused }.map { it.id }.toSet()
 
     /**
      * Only what answers a question asking for [providers], as the server decides: a credential of that
@@ -73,7 +79,7 @@ data class CredentialCatalog(
                     "managedConnectors" -> includedUsage(row)
                     "monidIntegrations" -> detail?.let { Words(R.string.storetext_credentials_vault, it) }
                     else -> detail
-                }, unavailable)
+                }, unavailable, refused = row["status"]?.stringValue == "reconnect_required")
             }
             if (items.isEmpty()) null else Section(provider, items)
         },
@@ -94,7 +100,7 @@ data class CredentialCatalog(
             "sonarqube" to "sonarqubeIntegrationIds", "notion" to "notionIntegrationIds", "upstash" to "upstashAccountIds",
             "resend" to "resendIntegrationIds", "trello" to "trelloIntegrationIds", "figma" to "figmaIntegrationIds", "supabase" to "supabaseIntegrationIds", "vercel" to "vercelIntegrationIds", "canva" to "canvaIntegrationIds", "cloudflare" to "cloudflareAccountIds",
             "betterstack" to "betterStackIntegrationIds", "uptime-kuma" to "uptimeKumaInstanceIds",
-            "tailscale" to "tailscaleClientIds", "zeabur" to "zeaburIds", "vanta" to "vantaIntegrationIds",
+            "tailscale" to "tailscaleClientIds", "vanta" to "vantaIntegrationIds",
             "secureframe" to "secureframeIntegrationIds", "aws" to "awsRoleIds", "gcp" to "gcpServiceAccountIds",
             "azure" to "azureAccountIds", "linode" to "linodeAccountIds", "hetzner" to "hetznerAccountIds",
             "tencent" to "tencentAccountIds", "aliyun" to "aliyunAccountIds", "volcengine" to "volcengineAccountIds",
@@ -139,7 +145,6 @@ data class CredentialCatalog(
             Provider("aliyunAccounts", "aliyunAccountIds", "Alibaba Cloud", "accountId", listOf("label"), listOf("roleArn")),
             Provider("volcengineAccounts", "volcengineAccountIds", "Volcengine", "accountId", listOf("label"), listOf("roleTrn")),
             Provider("huaweiAccounts", "huaweiAccountIds", "Huawei Cloud", "accountId", listOf("label"), listOf("domainId")),
-            Provider("zeaburProviders", "zeaburIds", "Zeabur", "zeaburId", listOf("name"), listOf("kind")),
             Provider("onpremClusters", "onpremClusterIds", "Clusters", "clusterId", listOf("label"), listOf("contextName")),
             Provider("tailscaleClients", "tailscaleClientIds", "Tailscale", "clientId", listOf("label"), listOf("oauthClientId")),
             Provider("betterStackIntegrations", "betterStackIntegrationIds", "Better Stack", "integrationId", listOf("label"), emptyList()),
@@ -342,6 +347,7 @@ enum class PermissionMode(val raw: String, @StringRes private val titleId: Int, 
     val subtitle: String get() = Words(subtitleId)
 
     companion object {
-        fun from(raw: String?) = entries.firstOrNull { it.raw == raw } ?: Auto
+        /** The stored pick for new conversations: none yet is Full Access, as on Desktop and iOS; an unknown one is Auto Mode. */
+        fun from(raw: String?) = if (raw == null) Bypass else entries.firstOrNull { it.raw == raw } ?: Auto
     }
 }

@@ -111,6 +111,17 @@ extension NuphosAPI {
         return detail
     }
 
+    /// `GET /agent/conversations/:sessionId/messages`: up to 1,000 messages before the index `before`.
+    /// Kept nowhere: an encrypted chat's words stay in memory.
+    static func messagesBefore(_ before: Int, token: String, teamId: String, sessionId: String) async throws -> EarlierMessages {
+        try await get(
+            "agent/conversations/\(sessionId)/messages",
+            query: [URLQueryItem(name: "teamId", value: teamId), URLQueryItem(name: "before", value: String(before)),
+                    URLQueryItem(name: "limit", value: "1000")],
+            token: token, timeout: 20
+        )
+    }
+
     /// The last full read of a conversation on this device, to show while it is read again.
     static func cachedConversationDetail(token: String, sessionId: String) -> AgentConversationDetail? {
         LaunchCache.chat(sessionId, token: token).flatMap { try? decoder.decode(AgentConversationDetail.self, from: $0) }
@@ -219,10 +230,8 @@ extension NuphosAPI {
         switch http.statusCode {
         case 200..<300:
             return data
-        case 403 where needsStepUp(data):
-            throw Failure.reauthRequired
         case 401, 403:
-            throw Failure.unauthorized
+            throw reauthFailure(data) ?? .unauthorized
         default:
             let message = (try? decoder.decode(ErrorEnvelope.self, from: data))?.error?.message
             throw Failure.http(http.statusCode, message: message)

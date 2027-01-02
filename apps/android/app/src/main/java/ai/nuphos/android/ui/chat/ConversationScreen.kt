@@ -11,6 +11,11 @@ import ai.nuphos.android.data.TransferDownloads
 import ai.nuphos.android.model.RefKind
 import androidx.compose.ui.text.AnnotatedString
 import ai.nuphos.android.ui.chats.ChannelFiles
+import ai.nuphos.android.ui.chats.ChatDecisions
+import ai.nuphos.android.ui.chats.DecisionBubble
+import ai.nuphos.android.ui.chats.rememberQuestionConnect
+import ai.nuphos.android.session.BotQuestions
+import ai.nuphos.android.session.OpenQuestions
 import ai.nuphos.android.ui.components.rememberAttachmentRefs
 import ai.nuphos.android.ui.components.annotate
 import ai.nuphos.android.ui.components.attachmentChips
@@ -106,6 +111,7 @@ import ai.nuphos.android.ui.components.nuphosBackdropSource
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -235,14 +241,24 @@ fun ConversationScreen(
     var toolDetail by remember { mutableStateOf<ChatPart.Tool?>(null) }
     var editing by remember(session) { mutableStateOf<ComposerSubmission?>(null) }
 
+    // Opened from an Inbox mention: the message to go to, until it is in view or known to be gone.
+    var jumpTo by remember(session) { mutableStateOf(ai.nuphos.android.model.ChannelPostJump.pending[sessionId]) }
     LaunchedEffect(session) {
+        ai.nuphos.android.model.ChannelPostJump.pending.remove(sessionId)
         val prompt = store.pendingPrompt
         store.pendingPrompt = null
         if (fresh && prompt != null) {
             session.send(prompt)
         } else if (session.needsLoad) {
-            session.load()
+            session.load(reaching = jumpTo)
         }
+    }
+    // An older message in a chat already read: read back to it, once no turn is running.
+    LaunchedEffect(session, jumpTo, session.needsLoad, session.idle) {
+        val target = jumpTo ?: return@LaunchedEffect
+        if (session.needsLoad || !session.idle) return@LaunchedEffect
+        session.loadBack(target)
+        if (!session.has(target)) jumpTo = null
     }
     // Picks up turns started elsewhere, only while on screen and in the foreground.
     LaunchedEffect(session, lifecycle) {
@@ -285,8 +301,35 @@ fun ConversationScreen(
         }
         onDispose { session.bindLocalSender(null) { null } }
     }
-    val rows = ChatRow.rows(session, ai.nuphos.android.ui.agent.rememberComputerPresence(auth.token, session.teamId, session.runtimeId))
+    // What this Task's agent is waiting to hear, drawn where it can be answered.
+    val questions = remember(session, auth.token) { auth.token?.let { OpenQuestions(OpenQuestions.Api(it, session.teamId)) } }
+    var shownQuestion by remember(questions) { mutableStateOf<String?>(null) }
+    // The Task summary answers them too, so closing it reads the list again.
+    var showSummary by remember(session, selectedTeamId) { mutableStateOf(false) }
+    // Both outlive the sheet, which closes as soon as an answer is sent.
+    val questionScope = rememberCoroutineScope()
+    val questionDrafts = rememberSaveableStateHolder()
+    LaunchedEffect(questions, resourcesAllowed, session.isNew, session.isStreaming, showSummary) {
+        if (questions == null || !resourcesAllowed || session.isNew) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                questions.refresh { rows -> BotQuestions.open(rows.filter { it.sessionId == session.sessionId }) }
+                delay(20_000)
+            }
+        }
+    }
+    val rows = ChatRow.withQuestions(
+        ChatRow.rows(session, ai.nuphos.android.ui.agent.rememberComputerPresence(auth.token, session.teamId, session.runtimeId)),
+        questions?.list.orEmpty(), session.messages)
     val openLink = rememberLinkHandler(nav)
+
+    val shown = shownQuestion
+    if (shown != null && questions != null) {
+        val consent = remember { AiAccess.revision }
+        val allowed = { AiAccess.revision == consent && store.selectedTeam?.id == session.teamId && auth.aiAllowed }
+        ChatDecisions(questions, questions.list, session.sessionId, listOf(shown), questionScope, allowed,
+            rememberQuestionConnect(questions, allowed), openLink, { openLink(it.link(session.teamId)) }, questionDrafts) { shownQuestion = null }
+    }
 
     var showTriggers by remember(sessionId) { mutableStateOf(false) }
     // A Trigger's Edit starts a message to the agent; the composer below picks it up.
@@ -294,7 +337,6 @@ fun ConversationScreen(
     if (showTriggers && auth.token != null) {
         ConversationTriggersSheet(auth.token!!, session.teamId, sessionId, onEdit = { triggerEditDraft = it }) { showTriggers = false }
     }
-    var showSummary by remember(session, selectedTeamId) { mutableStateOf(false) }
     val summaryToken = auth.token
     val summaryAllowed = session.readAllowed && (!fresh || !session.isNew) && !newChat && auth.aiAllowed && selectedTeamId == session.teamId &&
         summaryToken != null && conversation?.isBot != true && ai.nuphos.android.model.BotFaces.face(sessionId) == null
@@ -397,6 +439,8 @@ fun ConversationScreen(
                             latestRequest = session.scrollToLatestRevision,
                             modifier = Modifier.fillMaxSize(),
                             bottomInset = bottomInset,
+                            jumpTo = jumpTo?.let { ChatRow.rowId(rows, it) },
+                            onJumped = { jumpTo = null },
                         ) { row ->
                             ChatRowView(
                                 row = row,
@@ -409,6 +453,8 @@ fun ConversationScreen(
                                 onOpenChannel = { channelId ->
                                     nav.navigate("channel/${android.net.Uri.encode(channelId)}") { launchSingleTop = true }
                                 },
+                                onOpenQuestion = { shownQuestion = it },
+                                questionFailures = questions?.failures.orEmpty(),
                             )
                         }
                     } }
@@ -571,7 +617,8 @@ ai.nuphos.android.ui.agent.RuntimesPage()
                     QueuedStrip(
                         // The composer keeps its height on a short screen with the keyboard up; the queue scrolls in what is left.
                         modifier = Modifier.weight(1f, fill = false).background(chatCanvas),
-                        items = queuedStripItems(session.queued, serverQueue.items, serverQueue.steering) { !session.canTakeQueued(it) },
+                        items = queuedStripItems(session.queued, serverQueue.items, serverQueue.steering, held = serverQueue.held != null,
+                            inChat = { id -> session.messages.any { it.id == id } }) { !session.canTakeQueued(it) },
                         hold = usageHoldNotice(serverQueue.held),
                         canSteer = session.canSteer && !session.readOnly && !session.isArchived,
                         enabled = queueReady,
@@ -682,8 +729,14 @@ private fun ChatRowView(
     onOpenChannel: ((String) -> Unit)? = null,
     onEditRejected: () -> Unit = {},
     onOpenConnectors: (() -> Unit)? = null,
+    onOpenQuestion: (String) -> Unit = {},
+    questionFailures: Map<String, String> = emptyMap(),
 ) {
     when (row) {
+        is ChatRow.Question -> Column {
+            DecisionBubble(row.question) { onOpenQuestion(row.question.id) }
+            questionFailures[row.question.id]?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
         is ChatRow.Timestamp -> TimestampLabel(row.date)
         is ChatRow.Event -> AgentEventRow(row, onLink, onOpenChannel) {
             UserAttachments(row.content, session, userRefs(row.content, session.canReadAttachments))
@@ -711,7 +764,7 @@ private fun ChatRowView(
             val allowed = { session.canReadDownloads && auth.aiAllowed && agents.selectedTeam?.id == session.teamId }
             if (allowed()) TransferCard(
                 ai.nuphos.android.model.TransferUpload(row.group.groupId, row.group.files.map { it.fileName }),
-                { session.transferGroup(row.group.groupId) }, allowed(), allowed, compact = true)
+                { session.transferGroup(row.group.groupId) }, allowed(), allowed, compact = true, onLink = onLink)
         }
         is ChatRow.Reasoning -> ReasoningTile(row.part)
         is ChatRow.Tool -> {

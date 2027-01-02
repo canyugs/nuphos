@@ -1,4 +1,5 @@
 import { getConversationPreviewAttachment, isTurnRevoked } from '@/lib/agent/db'
+import { reportRefusedSignIn } from '@/lib/agent/devices/agent-registry-store'
 import { sameRuntimeUrl } from '@/lib/agent/devices/local-runtime/address'
 import { instructionsUpdate } from '@/lib/instructions/prompt'
 
@@ -7,18 +8,20 @@ import {
   setClaudeCodeAutonomousPermissionHandler,
   setClaudeCodeAutonomousUpdateHandler,
 } from './autonomous-session-observer'
-import { backgroundWorkPrompt, markBackgroundWorkLost } from './background-work'
+import { backgroundWorkPrompt, noteLostInnerSession } from './background-work'
 import { e2eTurn } from './e2e-turn'
 import { openConversationSession } from './open-conversation-session'
-import { pendingTurnDefaults } from './own-session-config'
+import { pendingTurnSettings } from './own-session-config'
+import { codexAccountLookupFailed } from './plain-failure'
 import { promptFailure } from './prompt-failure'
 import { redactedPromptUpdates } from './redacted-prompt-updates'
+import { promptLead, resendWhenReplaced } from './replaced-session-resend'
 import { retractedPrompt } from './retracted-notice'
 import { materializeRuntimeAttachments } from './runtime-attachments'
 import { noteTurnSignIn } from './runtime-auth-refusal'
 import { assertConversationRuntimeAvailable } from './runtime-portability-store'
 import { refusal } from './runtime-refusal'
-import { settledTurn } from './session-config-record'
+import { settledTurn, startedTurn } from './session-config-record'
 import {
   previewSessionPrincipalChanged,
   sessionContextStale,
@@ -36,7 +39,6 @@ import { renewTurnCredentials } from './turn-credential-renewal'
 import { cancels, lostBeforePrompt, probeFailure } from './turn-diagnostics'
 
 import type { PromptTurnArgs } from './prompt-turn-args'
-import type { TeamSession } from './team-openab-runtime'
 
 export {
   previewRuntimeObservability,
@@ -71,6 +73,14 @@ export const runClaudeCodePreviewPrompt = (args: Omit<PromptTurnArgs, 'onPromptS
     promptSent = true
   }
   const turn = promptTurn({ ...args, onPromptSend }).catch(async (error: unknown) => {
+    // A failed account lookup is queued to run again, which a turn stopped or revoked must not be.
+    if (codexAccountLookupFailed(error)) {
+      const revoked = await isTurnRevoked(args.conversationId, args.turnKey).catch(() => false)
+      // A Stop can land during that read, so its flag is read after it.
+
+      if (revoked || cancels(args.signal))
+        return { stopReason: 'cancelled', ...(promptSent ? {} : { unsent: true as const }) }
+    }
     // Once sent, the runtime may be running it: sending it again could run it twice.
     if (promptSent || cancels(args.signal)) throw error
     // Losing computer access fails preparation in whatever way comes first: that is a stop.
@@ -80,7 +90,7 @@ export const runClaudeCodePreviewPrompt = (args: Omit<PromptTurnArgs, 'onPromptS
     throw lostBeforePrompt(error)
   })
 
-  return noteTurnSignIn(args.teamId, args.endpoint.runtimeId, turn)
+  return noteTurnSignIn(args.teamId, args.endpoint.runtimeId, turn, reportRefusedSignIn)
 }
 
 async function promptTurn(args: PromptTurnArgs): Promise<{ stopReason: string; unsent?: true }> {
@@ -145,6 +155,11 @@ async function promptTurn(args: PromptTurnArgs): Promise<{ stopReason: string; u
     throw refusal(observed.label ?? 'The agent cannot accept a message yet')
 
   const session = await open()
+  // A lost session found while opening may have moved the stored settings back to the pick.
+  const attachment =
+    fresh && currentAttachment
+      ? await getConversationPreviewAttachment(args.conversationId, args.teamId)
+      : currentAttachment
   const principalChanged = previewSessionPrincipalChanged(session, args.userId, args.runtime)
 
   const nextContext = {
@@ -152,7 +167,7 @@ async function promptTurn(args: PromptTurnArgs): Promise<{ stopReason: string; u
     systemPrompt: args.systemPrompt ?? (principalChanged ? undefined : session.systemPrompt),
     runtime: {
       ...(args.runtime || principalChanged ? args.runtime : session.runtime),
-      defaults: turnDefaults(session, currentAttachment),
+      defaults: turnDefaults(session, attachment),
       // Fixed when the session opened; a turn's own runtime context never carries it.
       workingDirectory: session.runtime?.workingDirectory,
     },
@@ -160,7 +175,7 @@ async function promptTurn(args: PromptTurnArgs): Promise<{ stopReason: string; u
     conversationOwnerUserId: args.conversationOwnerUserId ?? args.userId,
     locale: args.locale,
   }
-  const activeTurn = { cancelled: cancels(args.signal) } as NonNullable<TeamSession['activeTurn']>
+  const activeTurn = startedTurn(cancels(args.signal), args.text, args.userId)
   const onAbort = () => {
     if (!cancels(args.signal)) return
     activeTurn.cancelled = true
@@ -177,7 +192,7 @@ async function promptTurn(args: PromptTurnArgs): Promise<{ stopReason: string; u
 
     activeTurn.client = client
     if (activeTurn.cancelled) return { stopReason: 'cancelled', unsent: true }
-    nextContext.runtime.defaults = await pendingTurnDefaults(client, session, currentAttachment)
+    Object.assign(nextContext.runtime, await pendingTurnSettings(client, session, attachment))
     if (activeTurn.cancelled) return { stopReason: 'cancelled', unsent: true }
     // MCP tokens, runtime environment, and the personal portion of the system
     // prompt are execution-principal scoped. A shared Slack conversation can
@@ -196,7 +211,11 @@ async function promptTurn(args: PromptTurnArgs): Promise<{ stopReason: string; u
       )
 
       session.contextDeliveredAt = Date.now()
-      if (!alive) fresh = await markBackgroundWorkLost(session, 'session_lost')
+      if (!alive)
+        ({ fresh, defaults: nextContext.runtime.defaults } = await noteLostInnerSession(
+          session,
+          nextContext.runtime.defaults,
+        ))
       if (activeTurn.cancelled) return { stopReason: 'cancelled', unsent: true }
       // Transport routing only; runtime admission owns execution.
       if (rebind) {
@@ -216,17 +235,8 @@ async function promptTurn(args: PromptTurnArgs): Promise<{ stopReason: string; u
     const update = await instructionsUpdate(args.teamId, args.userId, args.conversationId, fresh)
     const putBack: (() => Promise<unknown>)[] = []
     const work = await backgroundWorkPrompt(session, args, putBack)
-    // The lead ends with the current message's header, nearest its words.
-    const lead = [
-      attachments.length
-        ? 'Attached files are already on this runtime. Use your native image/file reading tools to inspect them before answering.'
-        : '',
-      await retractedPrompt(session, work.lost === 'session_lost', putBack),
-      session.endpoint.provider === 'codex' ? '' : update.text,
-      work.message,
-    ]
-      .filter(Boolean)
-      .join('\n\n')
+    const retracted = await retractedPrompt(session, work.lost === 'session_lost', putBack)
+    const instructions = session.endpoint.provider === 'codex' ? '' : update.text
     const target = {
       teamId: session.teamId,
       conversationId: session.conversationId,
@@ -249,8 +259,8 @@ async function promptTurn(args: PromptTurnArgs): Promise<{ stopReason: string; u
     // A refusal or transport failure does not grant authority to cancel or
     // replace the runtime session. Its snapshot remains the lifecycle source.
     args.onPromptSend()
-    const result = await client
-      .prompt(
+    const send = (retractedNotice: string, message: string) =>
+      client.prompt(
         session.openabSessionId,
         args.text,
         text.onTextDelta,
@@ -264,10 +274,18 @@ async function promptTurn(args: PromptTurnArgs): Promise<{ stopReason: string; u
           session.activeTurn = activeTurn
           if (activeTurn.cancelled) client.cancel(session.openabSessionId)
         },
-        { ...nextContext, instructionsUpdate: update.text, e2e },
+        {
+          ...nextContext,
+          instructionsUpdate: update.text,
+          e2e,
+          promptId: args.promptId,
+          resendable: Boolean(args.freshSessionMessage),
+        },
         attachments,
-        lead,
+        promptLead(attachments.length > 0, retractedNotice, instructions, message),
       )
+    const result = await send(retracted, work.message)
+      .catch(resendWhenReplaced(session, args, nextContext.runtime, putBack, send))
       .catch(async (error: unknown) => {
         throw await promptFailure(error, session, nextContext.runtime.defaults, putBack)
       })

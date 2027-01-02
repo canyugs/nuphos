@@ -1,8 +1,10 @@
 import { openConnection, renewConnection } from '@/lib/oauth/connections'
+import { normalizeScope, scopeCovers } from '@/lib/oauth/metadata'
 import {
   authCodeApprovedAt,
   consumeAuthCode,
   consumeRefreshToken,
+  findRefreshToken,
   getGrantUser,
   issueRefreshToken,
   refreshTokenApprovedAt,
@@ -103,6 +105,8 @@ export function registerOauthTokenRoute(router: Router<'/oauth', BlankEnv>) {
         userId: record.userId,
         clientId: record.clientId,
         redirectUri: record.redirectUri,
+        scope: record.scope,
+        teamIds: record.teamIds,
         approvedAt,
       })
 
@@ -117,6 +121,7 @@ export function registerOauthTokenRoute(router: Router<'/oauth', BlankEnv>) {
         resource: record.resource,
         issuer: baseUrl(),
         scope: record.scope,
+        teamIds: record.teamIds,
         approvedAt,
         ttlSec: ACCESS_TOKEN_TTL_SEC,
       })
@@ -125,6 +130,7 @@ export function registerOauthTokenRoute(router: Router<'/oauth', BlankEnv>) {
         userId: record.userId,
         grantId,
         scope: record.scope,
+        teamIds: record.teamIds,
         resource: record.resource,
         approvedAt,
       })
@@ -145,10 +151,31 @@ export function registerOauthTokenRoute(router: Router<'/oauth', BlankEnv>) {
       if (!clientId || !refreshToken) {
         return tokenError(c, 'invalid_request', 'Missing client_id or refresh_token')
       }
+      // Check the client and requested scope before consuming: an invalid_scope or
+      // client mismatch must leave the refresh token usable for a corrected retry.
+      const found = await findRefreshToken(refreshToken)
+
+      if (!found) return tokenError(c, 'invalid_grant', 'Refresh token is invalid or expired')
+      if (found.clientId !== clientId) return tokenError(c, 'invalid_grant', 'client_id mismatch')
+      const requestedScope = get('scope')
+      let scope = found.scope
+
+      if (requestedScope) {
+        const normalized = normalizeScope(requestedScope)
+
+        if (!normalized || !scopeCovers(found.scope, normalized)) {
+          return tokenError(c, 'invalid_scope', 'Requested scope is invalid or exceeds the grant')
+        }
+        scope = normalized
+      }
+      if (found.expiresAt.getTime() < Date.now()) {
+        await consumeRefreshToken(refreshToken)
+
+        return tokenError(c, 'invalid_grant', 'Refresh token is invalid or expired')
+      }
       const record = await consumeRefreshToken(refreshToken)
 
       if (!record) return tokenError(c, 'invalid_grant', 'Refresh token is invalid or expired')
-      if (record.clientId !== clientId) return tokenError(c, 'invalid_grant', 'client_id mismatch')
       const approvedAt = refreshTokenApprovedAt(record)
 
       if (!(await getGrantUser(record.userId, approvedAt))) {
@@ -170,7 +197,8 @@ export function registerOauthTokenRoute(router: Router<'/oauth', BlankEnv>) {
         grantId,
         resource: record.resource,
         issuer: baseUrl(),
-        scope: record.scope,
+        scope,
+        teamIds: record.teamIds,
         approvedAt,
         ttlSec: ACCESS_TOKEN_TTL_SEC,
       })
@@ -179,7 +207,8 @@ export function registerOauthTokenRoute(router: Router<'/oauth', BlankEnv>) {
         clientId: record.clientId,
         userId: record.userId,
         grantId,
-        scope: record.scope,
+        scope,
+        teamIds: record.teamIds,
         resource: record.resource,
         approvedAt,
       })
@@ -189,7 +218,7 @@ export function registerOauthTokenRoute(router: Router<'/oauth', BlankEnv>) {
         token_type: 'Bearer',
         expires_in: ACCESS_TOKEN_TTL_SEC,
         refresh_token: rotated,
-        scope: record.scope,
+        scope,
       })
     }
 

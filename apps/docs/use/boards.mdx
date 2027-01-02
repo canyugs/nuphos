@@ -18,7 +18,6 @@ Four places in Nuphos look alike. Use this table to tell them apart.
 | Where you see it | What it is | Shared with the team? |
 |---|---|---|
 | **Boards** (top of the sidebar) | Pages your team keeps and edits together. This page is about them. | Yes |
-| **Stats** → **Custom boards** | Panels a Bot builds from your connected accounts, such as charts and numbers. See [Dashboards and designs](/use/desktop-tour#dashboards-and-designs). | Yes |
 | **Designs** | A canvas of screens for desktop, tablet or phone, for trying out a product idea. | Yes |
 | A one-page HTML [artifact](/use/desktop-tour#artifacts-and-terminals) in a chat | A page a Bot shows you inside one chat. It keeps no data between visits. | Only if you share it |
 
@@ -82,6 +81,7 @@ You can do some things yourself, right on the page. For bigger changes, go back 
 - **Refresh its data.** If the Board has [runners](#keep-a-board-up-to-date-with-a-runner) and you're an Editor or Administrator, the same button is called **Refresh data**. It runs all of the Board's runners now, and its icon spins until they finish. New results show up on the page by themselves.
 - **Export it.** Choose **Export** to save a copy of the page with its current entries as one HTML file. The copy opens in any browser without Nuphos or an internet connection. It is read-only and doesn't update when the Board changes. Viewers can export too.
 - **Go back.** Choose **All Boards** to return to the list.
+- **Choose who sees it.** Open the sharing menu next to the Board's name and pick **Team**, **Private** or **Specific members**. See [Who can see and edit](#who-can-see-and-edit).
 - **Delete it.** Choose **Delete Board** and confirm. The Board and its entries are removed for everyone on the team.
 
 ### In the chat
@@ -93,25 +93,25 @@ Ask a Bot or Task when you want to:
 - add, change or remove many entries at once
 - keep the Board up to date automatically, with a [runner](#keep-a-board-up-to-date-with-a-runner) or by pairing a Bot with a [Trigger](/agent/triggers)
 
-### Pin a Board to a Bot
-
-Keep the Boards a Bot works on one click away from its chat. Open **Bot details** (select the Bot's name at the top of its chat), then select **+** next to **Pinned Boards** and choose a Board. The Bot's own Boards are listed first. Select a pinned Board to open it. Select the unpin button next to it to remove it.
-
-Everyone who can open the Bot sees its pinned Boards. Only the Bot's owner can pin or unpin them, and a Bot holds up to 20. A Board that is deleted drops off the list.
-
 ## Keep a Board up to date with a runner
 
-A **runner** is a small script that a Bot attaches to a Board. Each time it runs, it reads data, for example from one of your team's connected accounts, and writes the result into one entry on the Board. The Bot also changes the page so that it shows that entry. Runners work like the panels in **Stats** → **Custom boards**.
+A **runner** is a small script that a Bot attaches to a Board. Each time it runs, it reads data, for example from one of your team's connected accounts, and writes the result into one entry on the Board. The Bot also changes the page so that it shows that entry.
 
 To add one, ask in a chat. For example: "Add a runner to the Launch Board that counts open incidents every day."
 
-- **When it runs.** Daily, weekly or monthly, or only when someone runs it: choose **Refresh data** in the desktop app, or ask a Bot to run it now. Scheduled runs start at the beginning of the day in UTC. If a run is still going, asking again does nothing until it finishes.
+- **When it runs.** Daily, weekly or monthly, or only when someone runs it: choose **Refresh data** in the desktop app or **Reload** in the mobile app, or ask a Bot to run it now. Scheduled runs start at the beginning of the day in UTC. If a run is still going, asking again does nothing until it finishes.
 - **Where it runs.** On a computer of the person who last saved the runner: one of their own computers or one of the team's computers from Nuphos. If none of them is online, the run fails and the entry says so.
 - **What it can reach.** Only the connected accounts chosen for that runner. The runner runs as the person who last saved it, so it stops working if that person leaves the team or becomes a Viewer.
 - **When a run fails.** The entry keeps the last good result and shows what went wrong, such as an error in the script or a result that is too large.
-- **Limits.** A result can be up to 512 KB. A Board can have up to 20 runners.
+- **Limits.** A result can be up to 512 KB. A Board can have up to 25 runners.
 
 Anyone on the team sees a runner's results. Only Editors and Administrators see its script.
+
+### Pin a runner's result to Stats
+
+To watch a result without opening its Board, open **Stats**, select **Add card**, choose **Pinned panel**, then open the Board and check the results you want. Each one becomes a card with a button that opens its Board. The card shows what the runner last wrote and doesn't run it.
+
+A card can draw a result that the runner wrote as a chart, a number or a table. Other results stay on the Board and aren't offered.
 
 ## Organize Boards with folders
 
@@ -129,8 +129,9 @@ The desktop list is sorted by name, both for folders and for Boards inside them.
 On iPhone, iPad and Android, open the **Boards** tab at the bottom of the app to view your team's Boards.
 
 - **Browse in team order.** Pinned Boards appear in a **Pinned** section at the top, followed by expandable folders and unfiled Boards in your team's shared order. Pull down to refresh the list.
-- **Pin or unpin Boards.** **Editors** and **Administrators** can swipe or press and hold a Board to **Pin** or **Unpin** it for everyone on the team. On Android, swiping left only shows the button, so tap it to finish. **Viewers** can open and read Boards without changing pins or entries.
+- **Pin or unpin Boards.** Swipe or press and hold a Board you can edit to **Pin** or **Unpin** it for everyone on the team. On Android, swiping left only shows the button, so tap it to finish. **Editors** and **Administrators** can edit the Boards they see, except ones shared with them as **Can view**. **Viewers** can change only their own Boards, and read the others without changing pins or entries.
 - **Open and reload a Board.** Tap a Board to view and interact with it. On iPhone and iPad, an open Board updates by itself when a person, a Bot or a runner changes it. If the page still looks out of date, use **Reload** in the top bar. On Android, an open Board doesn't update by itself, so tap **Reload** in the top bar to see changes.
+- **Run a Board's runners.** For **Editors** and **Administrators** who can edit the Board, **Reload** also runs the Board's runners, and the new results show as each run finishes. For **Viewers**, and on a Board shared with you as **Can view**, it only reads the Board again.
 - **Scroll back to the top.** On Android, tap the Board's title in the top bar to scroll back to its top. On iPhone and iPad, tap the status bar.
 - **Same sandbox limits.** Just like on desktop, each Board runs in an isolated sandbox with no internet access, no external navigation, pop-ups or form submissions, and no access to app credentials.
 
@@ -138,7 +139,22 @@ To create, rename, move or delete Boards or manage folders, use the desktop app 
 
 ## Who can see and edit
 
-Every Board is visible to the whole team. There is no private Board.
+A Board is shared with the whole team unless the member who holds it narrows that. To change it, open the Board on desktop and use the sharing menu next to its name.
+
+| Sharing | Who can open it | Who can change it |
+|---|---|---|
+| **Team** | Everyone on the team. This is the default. | Editors and Administrators. |
+| **Private** | Only you. | Only you. |
+| **Specific members** | You and the members you pick. | You, and the members you give **Can edit**. The rest get **Can view**. |
+
+You hold the Boards you create, including the ones a Bot or Task of yours creates. Only the holder can change who a Board is shared with, and only the holder can delete a Board that isn't shared with the team. If the holder leaves the team, its Administrators take the Board over.
+
+- **Any member can keep a Board private or share it with specific members**, including a Viewer. Sharing a Board with the whole team needs an Editor or Administrator, and so does changing who sees a Board that is already shared with the team.
+- **Can edit is capped by the member's team role.** An Editor or Administrator you give **Can edit** can change that Board's entries, rename it and move it. A Viewer you give **Can edit** still only reads it; a Viewer's own Boards stay theirs to change. Seeing, changing or running a runner's script needs an Editor or Administrator.
+- **A Board that isn't shared with you doesn't exist for you.** It's missing from your list, and its link shows a Board that can't be found.
+- **A Bot reaches what its owner reaches.** A Bot or Task can only read and change the Boards its owner can open.
+
+On a Board shared with the team, your role decides what you can do:
 
 | Role | What it can do |
 |---|---|
@@ -149,7 +165,7 @@ Every Board is visible to the whole team. There is no private Board.
 See [Members and roles](/team/members-and-roles) for the full list.
 
 <Warning>
-Anyone on your team can read a Board and its entries. Don't put passwords, API keys, tokens or other secrets in a Board. Don't ask a Bot to put them there either.
+Everyone a Board is shared with can read it and its entries, and that is your whole team unless you make it private or pick specific members. Don't put passwords, API keys, tokens or other secrets in a Board. Don't ask a Bot to put them there either.
 </Warning>
 
 A Board's page runs in an isolated sandbox with no internet access. It can't load images, fonts, scripts or data from the web, and it can't open pop-ups or submit forms. In the desktop app, a web link (`http` or `https`) you click in a Board opens in your browser. A page that needs live data from the web can't get it by itself. Ask a Bot to put the data into the Board's entries instead.
@@ -158,9 +174,9 @@ A Board's page runs in an isolated sandbox with no internet access. It can't loa
 
 - **Create a Board from the Boards list.** Boards come from a Bot, a Task or **Save to Boards**.
 - **Edit a Board's page by hand.** Ask a Bot to change the layout.
-- **Make a private Board.** Every Board is visible to the whole team.
+- **Change sharing on mobile.** iPhone, iPad and Android only show the Boards shared with you, but the sharing menu is on desktop.
 - **Nest folders.** Folders have one level.
-- **Pin Boards or set a custom order on desktop.** The desktop list is sorted by name. On iPhone, iPad and Android, Editors and Administrators can pin or unpin Boards, and the list follows the team's shared order.
+- **Pin Boards or set a custom order on desktop.** The desktop list is sorted by name. On iPhone, iPad and Android, you can pin or unpin the Boards you can edit, and the list follows the team's shared order.
 - **Save a page larger than 500 KB.**
 - **Load content from the web inside a Board.** The page runs with no network.
 - **Manage runners in the app.** There's no runner screen yet. **Refresh data** runs all of a Board's runners at once. To add, change or delete one, or to run just one, ask a Bot or Task.

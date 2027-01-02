@@ -62,23 +62,25 @@ class AntigravityQuotaFixtureDeviceTest {
     }.build())
 
     @Test fun theInventoryNamesTheFamilyThatRanOut() {
-        inventory(gemini = 4, others = 100)
+        inventory(gemini = 100, others = 100)
         shot("antigravity-runtimes")
-        compose.onNodeWithText(limitReached, substring = true).assertTextContains("Claude & GPT · $limitReached · ", substring = true)
+        compose.onNodeWithText(limitReached, substring = true).assertTextContains("Gemini · $limitReached · ", substring = true)
         compose.onNodeWithText(limitReached, substring = true, useUnmergedTree = true).assertResetTimeOnOneLine()
         otherRuntimesReadAsBefore()
     }
 
-    @Test fun theInventoryNamesTheFamilyClosestToRunningOut() {
-        inventory(gemini = 38, others = 12)
+    /** #9378: the other family running out does not stop the runtime. */
+    @Test fun theInventoryNamesTheFamilyWithTheMostLeft() {
+        inventory(gemini = 38, others = 100)
         compose.onNodeWithText(left(62), substring = true).assertTextContains("Gemini · ${left(62)} · ", substring = true)
+        compose.onNodeWithText(limitReached, substring = true).assertDoesNotExist()
         otherRuntimesReadAsBefore()
     }
 
-    @Test fun theRuntimeMenuNamesTheFamilyThatRanOut() {
+    @Test fun theRuntimeMenuNamesTheFamilyWithTheMostLeft() {
         menu(gemini = 4, others = 100)
         shot("antigravity-menu")
-        compose.onNodeWithText(limitReached, substring = true, useUnmergedTree = true).assertTextEquals("Claude & GPT · $limitReached")
+        compose.onNodeWithText("Gemini", substring = true, useUnmergedTree = true).assertTextEquals("Gemini · ${left(96)}")
         compose.onNodeWithText(left(40), substring = true, useUnmergedTree = true).assertTextEquals(left(40))
     }
 
@@ -109,7 +111,7 @@ class AntigravityQuotaFixtureDeviceTest {
         compose.setContent {
             val quotas by produceState(emptyMap<String, RuntimeQuota>()) { value = api.quotas() }
             RuntimeFixtureTheme { Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                Box(Modifier.padding(16.dp)) { RuntimeChoiceList(listOf(antigravity, claude), antigravity.id, quotas, enabled = true) {} }
+                Box(Modifier.padding(16.dp)) { RuntimeChoiceList(listOf(antigravity, claude), antigravity.id, quotas, enabled = true, onSignIn = {}) {} }
             } }
         }
         compose.waitUntil(5_000) { compose.onAllNodesWithText(left(40), substring = true).fetchSemanticsNodes().isNotEmpty() }

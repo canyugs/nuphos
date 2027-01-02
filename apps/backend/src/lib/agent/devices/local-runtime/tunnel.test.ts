@@ -11,8 +11,10 @@ import {
   TUNNEL_CLOSE_SUPERSEDED,
 } from './holder'
 import { createMemoryPresenceStore } from './presence'
+import { closeUnsealed } from './recheck'
 import { processSingleton } from './singleton'
 import { DeviceRuntimeSocket, openLocalRuntimeSocket } from './socket'
+import { UNSEALED_REASON } from './tunnel-purpose'
 
 import type { TunnelBus } from './bus'
 import type { RuntimeTunnel } from './holder'
@@ -344,6 +346,38 @@ describe('local runtime tunnel', () => {
     await eventually(() => inT2.events.some((event) => event.type === 'message'))
 
     expect(inT2.events.some((event) => event.type === 'close')).toBe(false)
+  })
+
+  test('without a person, one team’s terminals close; its turns go on', async () => {
+    const bus = createLocalTunnelBus()
+    const presence = createMemoryPresenceStore()
+
+    await connectDesktop(bus, presence, new Set(['t1', 't2']), { echo: true })
+    const terminal = openStream(bus, presence, 't1', 'alice', 'control')
+    const turn = openStream(bus, presence, 't1', 'alice')
+    const elsewhere = openStream(bus, presence, 't2', 'alice', 'control')
+    const has = ({ events }: typeof turn, type: string) =>
+      events.some((event) => event.type === type)
+
+    await eventually(() => [terminal, turn, elsewhere].every((stream) => has(stream, 'open')))
+    await bus.publish(
+      holderChannel(owner.userId, owner.deviceId),
+      JSON.stringify({ t: 'revoke-actor', teamId: 't1' }),
+    )
+    await eventually(() => has(terminal, 'close'))
+    expect(terminal.events.find((event) => event.type === 'close')?.reason).toBe(UNSEALED_REASON)
+    for (const stream of [turn, elsewhere]) {
+      stream.socket.send('still here')
+      await eventually(() => has(stream, 'message'))
+      expect(has(stream, 'close')).toBe(false)
+    }
+  })
+
+  test('a team’s computers that cannot be looked up are logged, and nothing fails', async () => {
+    // No database is connected here.
+    const lines = await logged('warn', () => closeUnsealed('t1', ['alice']))
+
+    expect(lines.map((line) => line.event)).toEqual(['agent.local_runtime.close_unsealed_failed'])
   })
 
   test('an offline computer fails the connection instead of hanging, and says why', async () => {
@@ -1002,6 +1036,42 @@ test('a status report records the signed-in agents once, not on every repeat', a
     ['u1', 'd1', ['claude-code']],
     ['u1', 'd1', ['claude-code']],
   ])
+})
+
+test('status reports are recorded one at a time, in order', async () => {
+  const records: string[] = []
+  let release = () => {}
+  const slow = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const tunnel = await attachRuntimeTunnel(
+    'u1',
+    'd1',
+    { send() {}, close() {} },
+    {
+      bus: createLocalTunnelBus(),
+      presence: createMemoryPresenceStore(),
+      isMember: async () => true,
+      recordAgents: async (_userId, _deviceId, status) => {
+        const listed = String(status.agentInventory)
+
+        records.push(`${listed} started`)
+        if (listed === 'custom') await slow
+        records.push(`${listed} saved`)
+      },
+    },
+  )
+
+  tunnels.push(tunnel)
+  // Two reports that differ only in what the computer lists, as while an agent starts.
+  for (const agentInventory of [['custom'], ['codex']])
+    tunnel.receive(JSON.stringify({ t: 'status', status: { agents: {}, agentInventory } }))
+  await eventually(() => records.length > 0)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(records).toEqual(['custom started'])
+  release()
+  await eventually(() => records.length === 4)
+  expect(records).toEqual(['custom started', 'custom saved', 'codex started', 'codex saved'])
 })
 
 test('every usage report is handed to the recorder with its device', async () => {

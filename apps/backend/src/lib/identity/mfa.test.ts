@@ -386,6 +386,47 @@ describe('sign-in', () => {
     expect(sources[0]).not.toHaveProperty('ip')
   })
 
+  describe('by email, behind Cloudflare', () => {
+    const IP = '203.0.113.9'
+    const from = (path: string, body: unknown) =>
+      withCloudflareClientIp(() =>
+        app().request(path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'CF-Connecting-IP': IP },
+          body: JSON.stringify(body),
+        }),
+      )
+    const verifyCode = (extra = {}) =>
+      from('/auth/email/verify-code', { email: USER.email, code: '123456', ...extra })
+
+    test('through nuphos.ai, the session is recorded as the website’s', async () => {
+      expect((await verifyCode({ viaWebsite: true })).status).toBe(200)
+      expect(sources).toHaveLength(1)
+      expect(sources[0]).not.toHaveProperty('ip')
+    })
+
+    test('through nuphos.ai with MFA, so is the session the code starts', async () => {
+      const { secret } = await enroll()
+      const { error } = (await (await verifyCode({ viaWebsite: true })).json()) as {
+        error: { details: { mfaToken: string } }
+      }
+      const { mfaToken } = error.details
+      const res = await from('/auth/mfa/verify', { mfaToken, code: codeAt(secret, step(1)) })
+
+      expect(res.status).toBe(200)
+      expect(sources).toHaveLength(1)
+      expect(sources[0]).not.toHaveProperty('ip')
+    })
+
+    test.each([{}, { viaWebsite: false }, { viaWebsite: 'true' }])(
+      'from an app (%p), the address is recorded',
+      async (extra) => {
+        expect((await verifyCode(extra)).status).toBe(200)
+        expect(sources).toEqual([expect.objectContaining({ ip: IP })])
+      },
+    )
+  })
+
   test('a wrong code or an unknown challenge starts nothing', async () => {
     await enroll()
     const { mfaToken } = (
@@ -454,6 +495,25 @@ describe('step-up', () => {
     const { requireRecentVerification } = await import('@/lib/identity/step-up')
 
     await expect(requireRecentVerification(USER_ID, SESSION_ID)).resolves.toBeUndefined()
+  })
+
+  test('adding a program to a computer asks every account, and only a sign-in can answer', async () => {
+    signedIn(11)
+    const { customAgentDeps } = await import('@/routes/agent/routes-device-custom-agent')
+    const verify = customAgentDeps.verifyRecently
+
+    await expect(verify(USER_ID, SESSION_ID, true)).rejects.toMatchObject({
+      status: 403,
+      code: 'reauth_required',
+      details: { method: 'sign_in' },
+    })
+    // A personal, agent or run token has no session.
+    await expect(verify(USER_ID, undefined, true)).rejects.toMatchObject({
+      status: 403,
+      code: 'session_required',
+    })
+    session().createdAt = new Date(Date.now() - 2 * MINUTE)
+    await expect(verify(USER_ID, SESSION_ID, true)).resolves.toBeUndefined()
   })
 
   test('sensitive routes ask an old MFA session for a code, then let it through', async () => {

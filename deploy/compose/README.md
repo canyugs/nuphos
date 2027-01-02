@@ -13,7 +13,7 @@ All data lives in local volumes and **never touches production Mongo, Redis or S
 
 Mongo sits only on the internal `data` network, reachable by services on that network. The `runtime`, which executes agent code, is not on that network.
 
-The runtime joins your team as a computer with a one-time token, like any server (see [Connect the runtime](#connect-the-runtime)). It signs in to Claude itself, once; the login lives on its `runtime-home` volume. It publishes no port.
+The runtime joins your team as a computer with a one-time token, like any server (see [Connect the runtime](#connect-the-runtime)). You sign it in to Claude once, from Settings → Computers; the login lives on its `runtime-home` volume. It publishes no port.
 
 This page covers the full stack with no dev server. `bun run dev` at the repository root reuses the same service definitions through `docker-compose.dev.yml`: it starts only `mongo`, `rustfs` and `runtime` (compose project `nuphos-dev`, with volumes separate from this stack), publishes Mongo on `127.0.0.1`, runs the backend on the host with hot reload, and starts the runtime unjoined: create a token in Settings → Computers and run `bun run dev:join <token>` to join it to the team. Stop one stack before starting the other, since both bind RustFS to port 9000 (`bun run dev:stop` stops the dev one). See the root README.
 
@@ -36,7 +36,7 @@ Without `init-env.sh`, copy `.env.example` to `.env` and fill each value with th
 
 The runtime stays unjoined until you give it a token (see [Connect the runtime](#connect-the-runtime)).
 
-To change the runtime version, edit `RUNTIME_TAG` in `.env` (for example `0.1.130-claude-code`), then run `docker compose up -d runtime`.
+To change the runtime version, edit `RUNTIME_TAG` in `.env` (for example `0.1.140-claude-code`), then run `docker compose up -d runtime`.
 
 ## First sign-in
 
@@ -78,6 +78,26 @@ docker compose exec backend nuphos-admin join-token --team <team-id> --label bui
 It joins as the team owner's computer. The compose runtime does this for you (see [Connect the runtime](#connect-the-runtime)). On another server, run the command it prints
 (`NUPHOS_API_URL=<backend-url> nuphos agent --join -`) and paste the token; see
 [the CLI README](../../apps/cli/README.md#on-a-server) for running it under systemd.
+
+## Converting Dashboards
+
+Run these from `deploy/compose`.
+
+Boards replaced Dashboards. No page shows a Dashboard anymore, so one that was
+never converted keeps its data but nobody can open it: its old link says the
+Board was deleted or is no longer shared, its panels are gone from Home, and its
+scheduled refreshes and alerts stop.
+
+Convert them after upgrading, or before on 0.214. If you run a release older than
+0.214, upgrade to 0.214 first. Run the script without `--apply` to see what it
+would do, back up MongoDB, then run it with `--apply`:
+
+```bash
+docker compose exec backend bun run scripts/convert-dashboards-to-boards.ts
+docker compose exec backend bun run scripts/convert-dashboards-to-boards.ts --apply
+```
+
+Empty Dashboards and ones with more than 25 panels are left as they are.
 
 ## Upgrading a console-paired runtime
 
@@ -121,13 +141,9 @@ The `runtime` service starts `nuphos agent --join`, so it appears under Settings
 
    Leave the token in `.env`. The runtime saves its own credential on the `runtime-home` volume the first time and uses that on later starts; the token itself is single use. With no token set, the runtime discards that credential and starts unjoined (serving its setup console on port 8080, which is not published). `NUPHOS_API_URL` defaults to `http://backend:3000`, the address the runtime reaches inside the compose network (the URL `join-token` prints is for hosts outside it).
 
-3. Sign the runtime in to Claude once, with:
+3. Add Claude Code and sign in. In Settings → Computers, choose **+** on the new computer's card, then **Claude Code**, and follow the sign-in.
 
-   ```sh
-   docker compose exec runtime claude auth login
-   ```
-
-   The login is stored in `/home/node/.claude/.credentials.json` on the `runtime-home` volume, so it survives restarts. An operator may instead set `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) on the `runtime` service.
+   The login is stored on the `runtime-home` volume, so it survives restarts. Running `claude auth login` inside the container does not sign the runtime in: that login goes to a folder the runtime does not read.
 
 Cloud and database CLIs are not baked into the image: the runtime installs each one the first time the agent needs it, into the `runtime-home` volume, so later uses and restarts skip the download.
 
@@ -147,7 +163,7 @@ Reset procedure only when you want to erase all local data.
 
 **Chat**: start a new conversation on the runtime you connected and send a message; a reply should arrive.
 
-**Dashboards panel**: create a dashboard and add a panel (for example, ask the agent to build one in chat), then refresh it; the panel runs inside the `runtime` container as a `panel` job.
+**Board runner**: ask the agent to build a Board with a runner, then run it; the runner runs inside the `runtime` container.
 
 Checking with curl:
 
@@ -163,7 +179,7 @@ TEAM=$(curl -s -X POST localhost:3000/teams -H "authorization: Bearer $TOKEN" \
 curl -s localhost:3000/teams/$TEAM/agent-runtimes -H "authorization: Bearer $TOKEN" | jq
 ```
 
-After joining the runtime, the last request lists it with `kind: "local"`.
+After you join the runtime and add Claude Code, the last request lists it with `kind: "local"`.
 
 ## File transfers (optional)
 
@@ -182,6 +198,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://nuphos-host.lan:9000/health   # 
 docker compose exec runtime curl -s -o /dev/null -w '%{http_code}\n' http://nuphos-host.lan:9000/health   # on the stack's host
 ```
 
+RustFS deletes files sent in chats, stored under `transfers/` in the `nuphos-file-transfers` bucket, once they are older than a day. After you upgrade a stack without this rule, files of that age that are already there are deleted too. Every start of the `rustfs` service replaces all lifecycle rules of that bucket, so rules you added to it yourself are lost.
+
 ## Live voice calls (optional)
 
 Desktop, the iOS app and the Android app can hold a live voice call with a
@@ -192,7 +210,6 @@ the backend. Calls are off until a key is set:
 
 ```sh
 echo 'GEMINI_API_KEY=<key>' >> .env
-echo 'VOICE_CALL_MONTHLY_MINUTES=600' >> .env   # optional: minutes per team per month; unset is unlimited
 docker compose up -d backend
 ```
 
@@ -211,6 +228,13 @@ bills the key's account. Voice input is off until a key is set:
 echo 'OPENAI_API_KEY=<key>' >> .env
 docker compose up -d backend
 ```
+
+## Limit what each team may use (optional)
+
+Every team may use voice input, live voice calls and meetings. To decide which teams
+may, and for how many minutes a month, run a service of your own and set
+`NUPHOS_ENTITLEMENTS_URL` to it; see
+[Limit what each team may use](https://docs.nuphos.ai/developers/self-host#limit-what-each-team-may-use).
 
 ## Remote desktops over WebRTC (optional)
 

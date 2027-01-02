@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test'
 
+import { redactSecrets } from './scan'
 import { sealedSpans } from './scan-merge'
+import { redactSecretsSync } from './scan-sync'
 import { redactTokenShapesIn } from './scan-value'
 import { body } from './terminal-codes.fixture'
 
@@ -40,6 +42,40 @@ test.each([
   const [shown] = redactTokenShapesIn([text], true)
 
   expect(shown).not.toContain(KEY)
+})
+
+// Any 32 different characters read as random.
+const RANDOM = Buffer.from(Array.from({ length: 60 }, (_, i) => (i * 37) % 256)).toString(
+  'base64url',
+)
+const PLAIN = `e2e1.1.${RANDOM}`
+
+test.each([
+  ['alone', PLAIN],
+  ['after other words', `It broke: ${PLAIN}`],
+  ['in a path', `${PLAIN}/codex ENOENT`],
+])('a sealed value is no secret for being random: %s', async (_, text) => {
+  expect(redactSecretsSync(text)).toBe(text)
+  expect((await redactSecrets(text)).redacted).toBe(text)
+})
+
+test.each([
+  ['a phrase', `The cap on this API key ${PLAIN}`],
+  ['a name', `{"token":"${PLAIN}","password": '${PLAIN}', secret=${PLAIN}, x}`],
+  ['a name, with more after the value', `password=${PLAIN}-hunter22pass`],
+  ['a flag', `run --token ${PLAIN} --password="${PLAIN}"`],
+  ['a header', `Authorization: Bearer ${PLAIN}`],
+])('a value named a secret is redacted whatever it looks like: %s', async (_, text) => {
+  for (const shown of [redactSecretsSync(text), (await redactSecrets(text)).redacted]) {
+    expect(shown).not.toContain('e2e1.')
+    expect(shown).not.toContain('hunter22')
+  }
+})
+
+test('what is random beside a sealed value is redacted', () => {
+  const random = RANDOM.slice(8, 48)
+
+  expect(redactSecretsSync(`${PLAIN}/${random}`)).toBe(`${PLAIN}[REDACTED:high-entropy]`)
 })
 
 test('a team without encryption has the same strings redacted', () => {

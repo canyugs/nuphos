@@ -1,9 +1,4 @@
-export {
-  getAdminConversations,
-  getAdminConversationStats,
-  getLastActiveByTeam,
-  getLastActiveByUser,
-} from './db/admin'
+export { getAdminConversations, getLastActiveByTeam, getLastActiveByUser } from './db/admin'
 export { getAdminConversationWithMessages, getAdminFeedback } from './db/admin-feedback'
 export {
   forgetDeletedPins,
@@ -37,7 +32,9 @@ export {
   clearConversationPreviewTurn,
   consumeConversationRetracted,
   consumeConversationWorkLost,
+  conversationStoppedSince,
   markConversationRetracted,
+  markConversationStopped,
   forgetConversationPreviewSession,
   getConversationPreviewAttachment,
   isConversationArchived,
@@ -50,6 +47,7 @@ export {
   stampConversationRuntimeInstance,
   setConversationInstructionsDigest,
 } from './db/conversations-runtime'
+export { restartOnSavedPick } from './db/restart-on-saved-pick'
 export {
   buildEmptyContentFilteredReplyEvent,
   EMPTY_CONTENT_FILTERED_REPLY_EVENT,
@@ -92,7 +90,11 @@ export {
   liveTurnTranscriptLine,
 } from './db/transcript-read'
 export { recordMessageEditedInFork } from './db/message-edit'
-export { retractTrailingUserMessage, unstoreRequeuedMessages } from './db/transcript-retract'
+export {
+  retractTrailingUserMessage,
+  unstoreFailedReply,
+  unstoreRequeuedMessages,
+} from './db/transcript-retract'
 export {
   appendTranscriptMessages,
   getConversationMessagesHead,
@@ -103,7 +105,7 @@ export { restoreArchivedConversation, setConversationArchived } from './db/archi
 export { archiveConversationAs, setMemberArchived } from './db/member-archive'
 export { setConversationWatched } from './db/watch'
 
-export type { AdminFilterOp, StatWindows } from './db/admin'
+export type { AdminFilterOp } from './db/admin'
 export type { AdminFeedbackEntry } from './db/admin-feedback'
 export type { ConversationReadState } from './db/read-state'
 export type {

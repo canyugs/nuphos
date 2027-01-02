@@ -2,8 +2,10 @@ import {
   agentConversations,
   getConversationPreviewAttachment,
   markConversationWorkLost,
+  restartOnSavedPick,
   setConversationPreviewAttachment,
 } from '@/lib/agent/db'
+import { savedPick } from '@/lib/agent/db/settings-history'
 import { runtimeAddress, sameRuntimeUrl } from '@/lib/agent/devices/local-runtime/address'
 import { logEvent } from '@/lib/observability'
 
@@ -45,13 +47,21 @@ export async function attachOpenAbSession(
   // backend replica recreating it later applies the same ones.
   const conversation = await agentConversations().findOne(
     { sessionId: conversationId, teamId },
-    { projection: { initialSessionConfig: 1, workspace: 1 } },
+    { projection: { initialSessionConfig: 1, workspace: 1, settingsHistory: 1 } },
   )
-  const defaults = (stored ? storedPick(stored) : conversation?.initialSessionConfig) ?? {}
+  const resumes = stored && sameRuntimeUrl(stored.runtimeUrl, endpoint.url)
+  // The same session keeps what it runs; a new one starts on the saved pick.
+  const pick = savedPick({ ...conversation, claudeCodePreview: stored ?? undefined })
+  const defaults = resumes ? storedPick(stored) : pick
   const workingDirectory = workspaceDirectory(conversation, endpoint.runtimeId)
-  const sessionRuntime = { ...runtime, defaults, ...(workingDirectory && { workingDirectory }) }
+  const sessionRuntime = {
+    ...runtime,
+    defaults,
+    ...(resumes && { replacementDefaults: pick }),
+    ...(workingDirectory && { workingDirectory }),
+  }
 
-  if (stored && sameRuntimeUrl(stored.runtimeUrl, endpoint.url)) {
+  if (resumes) {
     // Resuming may immediately replay output, before the RPC response.
     onResume?.(stored.openabSessionId, defaults, workingDirectory)
     const { alive } = await client.loadSession(
@@ -74,8 +84,14 @@ export async function attachOpenAbSession(
       })
       await markConversationWorkLost(conversationId, teamId, 'session_lost')
     }
+    const restarted = alive ? undefined : await restartOnSavedPick(conversationId, teamId)
 
-    return { openabSessionId: stored.openabSessionId, fresh: !alive, defaults, workingDirectory }
+    return {
+      openabSessionId: stored.openabSessionId,
+      fresh: !alive,
+      defaults: restarted ?? defaults,
+      workingDirectory,
+    }
   }
   const { sessionId: openabSessionId } = await client.createSession(
     RUNTIME_CWD,

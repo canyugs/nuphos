@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 
 import { OpenAbRpcError } from '@/lib/claude-code-preview/acp-refusal-notice'
 import { OpenAbAcpClient } from '@/lib/claude-code-preview/openab-acp-client'
+import { resentAfter } from '@/lib/claude-code-preview/runtime-refusal'
 import { AppError } from '@/lib/errors'
 import { useAgentDb } from '@/lib/test/doubles/agent-db'
 import { useBoxWake } from '@/lib/test/doubles/box-wake'
@@ -237,6 +238,26 @@ test('a started turn that hits a usage limit reports incomplete execution once',
   expect(noticeText()).toContain('Handed back: PR is green')
 })
 
+test('a sealed failure is named as its target’s in the notice to the sender', async () => {
+  const sealed = `e2e1.1.${'A'.repeat(80)}`
+
+  installTurnRunner({
+    claimAgentRunOrEnqueue: async () => ({ mode: 'run', carried: [], release: () => {} }),
+    runAgentForTrigger: async (args) => {
+      runs.push(args)
+      if (args.sessionId === 'target') throw new OpenAbRpcError(`Internal error: ${sealed}`, -32603)
+
+      return { status: 'completed' }
+    },
+  })
+
+  const { run } = await startThreadTurn(data)
+
+  await expect(run).rejects.toThrow(sealed)
+  await settle()
+  expect(noticeText()).toContain(`sealed-for:target:${sealed}`)
+})
+
 // Every caller of startConversationTurn logs what its run rejects with; only a person can
 // sign in again, so that is not an error to page on.
 for (const [name, refused] of [
@@ -351,6 +372,97 @@ test('a computer offline past the grace fails the queued message and tells its s
   // The runner was entered, and the host was away, so this is not incomplete work.
   expect(noticeText()).toContain('did not run: The computer running this agent is offline.')
   expect(noticeText()).not.toContain('could not finish')
+})
+
+// Codex gives up on the ChatGPT account lookup after 15s; a turn it stops there ran nothing.
+const unchecked = () =>
+  new OpenAbRpcError('Internal error: workspace routing discovery timed out', -32603)
+
+/** The turn fails as the runtime runs it, having made `text` first. */
+function uncheckedUntil(answers: () => boolean, text = '') {
+  installTurnRunner({
+    claimAgentRunForSession: async () => () => {},
+    hasActiveAgentRunForSession: async () => false,
+    claimAgentRunOrEnqueue: async () => ({ mode: 'run', carried: [], release: () => {} }),
+    runAgentForTrigger: async (args) => {
+      if (args.sessionId === 'target' && !answers()) {
+        const error = unchecked()
+
+        resentAfter(error, args, { text, reasoning: '', tools: 0 })
+        throw error
+      }
+      runs.push(args)
+
+      return { status: 'completed' }
+    },
+  })
+}
+
+test('a wake whose account lookup fails waits in the queue, then runs', async () => {
+  let answers = false
+
+  uncheckedUntil(() => answers)
+  await enqueuePendingUserMessage('owner', 'target', threadMessage())
+
+  await startQueuedTurn('owner', 'target')
+  const [waiting] = await listPendingUserMessages('owner', 'target')
+
+  expect(waiting?.uncheckedSince).toBeString()
+  answers = true
+  await startQueuedTurn('owner', 'target')
+  await settle()
+  expect(runs.map((run) => run.sessionId)).toEqual(['target'])
+  expect(await hasPendingUserMessages('owner', 'target')).toBe(false)
+  expect(notices()).toHaveLength(0)
+})
+
+test('a lookup failing for minutes keeps the wake queued, with a longer gap', async () => {
+  uncheckedUntil(() => false)
+  await enqueuePendingUserMessage('owner', 'target', {
+    ...threadMessage(),
+    uncheckedSince: new Date(Date.now() - 10 * 60_000).toISOString(),
+  })
+
+  await startQueuedTurn('owner', 'target')
+  const [waiting] = await listPendingUserMessages('owner', 'target')
+
+  expect(Date.parse(waiting?.retryAfter ?? '') - Date.now()).toBeGreaterThan(60_000)
+  expect(notices()).toHaveLength(0)
+})
+
+test('an account lookup still failing past the grace tells the sender', async () => {
+  uncheckedUntil(() => false)
+  await enqueuePendingUserMessage('owner', 'target', {
+    ...threadMessage(),
+    uncheckedSince: new Date(Date.now() - 61 * 60_000).toISOString(),
+  })
+
+  await expect(startQueuedTurn('owner', 'target')).rejects.toThrow('workspace routing')
+  await settle()
+  expect(await hasPendingUserMessages('owner', 'target')).toBe(false)
+  expect(noticeText()).toContain('reach the model provider')
+})
+
+test('after a long lookup wait, an offline computer still gets its own grace', async () => {
+  const uncheckedSince = new Date(Date.now() - 10 * 60_000).toISOString()
+
+  offlineUntil(() => false)
+  await enqueuePendingUserMessage('owner', 'target', { ...threadMessage(), uncheckedSince })
+
+  await startQueuedTurn('owner', 'target')
+  const [waiting] = await listPendingUserMessages('owner', 'target')
+
+  expect(waiting?.offlineSince).toBeString()
+  expect(waiting?.uncheckedSince).toBe(uncheckedSince)
+  expect(notices()).toHaveLength(0)
+})
+
+test('a turn that said something before the lookup failed is not run again', async () => {
+  uncheckedUntil(() => false, 'On it.')
+  await enqueuePendingUserMessage('owner', 'target', threadMessage())
+
+  await expect(startQueuedTurn('owner', 'target')).rejects.toThrow('workspace routing')
+  expect(await hasPendingUserMessages('owner', 'target')).toBe(false)
 })
 
 test('an archived sender is still told, and its notice turn restores it', async () => {
