@@ -183,5 +183,4 @@
     <string name="shell_step_up_email_body">Tindakan ini memerlukan login terbaru. Masukkan kode 6 digit yang dikirim ke %1$s.</string>
     <string name="shell_step_up_no_new_code">Tidak ada kode baru yang dikirim. Masukkan kode terakhir jika Anda baru menerimanya, atau coba lagi nanti.</string>
     <string name="shell_step_up_continue">Lanjutkan</string>
-    <string name="inbox_select_question">Pilih pertanyaan untuk dijawab</string>
 </resources>
