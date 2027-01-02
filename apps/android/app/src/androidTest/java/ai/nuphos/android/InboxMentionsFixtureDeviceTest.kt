@@ -8,6 +8,12 @@ import ai.nuphos.android.session.AgentStore
 import ai.nuphos.android.session.OpenQuestions
 import ai.nuphos.android.ui.LocalAgentStore
 import ai.nuphos.android.ui.inbox.InboxPage
+import ai.nuphos.android.ui.inbox.InboxDecision
+import ai.nuphos.android.ui.inbox.WideInboxDetail
+import ai.nuphos.android.ui.inbox.rememberInboxSelection
+import ai.nuphos.android.ui.inbox.openInboxMention
+import ai.nuphos.android.ui.home.AdaptiveHomePanes
+import androidx.navigation.compose.currentBackStackEntryAsState
 import ai.nuphos.android.ui.theme.NuphosTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
@@ -69,6 +75,106 @@ class InboxMentionsFixtureDeviceTest {
                     }
                 }
             }
+        }
+    }
+
+    @Test fun wideInboxKeepsMentionsBesideTheSelectedQuestionAndOpensItsChat() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val width = inst.targetContext.resources.configuration.screenWidthDp
+        org.junit.Assume.assumeTrue("Wide Inbox requires 600 dp", width >= 600)
+        val dark = InstrumentationRegistry.getArguments().getString("darkTheme") == "true"
+        val mode = if (dark) "dark" else "light"
+        val inbox = OpenQuestions(asking(question))
+        runBlocking { inbox.refresh() }
+        val store = AgentStore("synthetic-no-credentials", inst.targetContext)
+        val wide = mutableStateOf(true)
+        val chatTab = mutableStateOf(false)
+        compose.setContent {
+            NuphosTheme(darkTheme = dark) {
+                CompositionLocalProvider(LocalAgentStore provides store) {
+                    val nav = rememberNavController()
+                    val selection = rememberInboxSelection(inbox)
+                    val current by nav.currentBackStackEntryAsState()
+                    AdaptiveHomePanes(wide.value, showingDetail = current?.destination?.route?.let { it != "home" } == true,
+                        listPane = {
+                            if (chatTab.value) Text("Bots")
+                            else InboxPage(inbox, selection, { true }, inline = wide.value,
+                                mentions = listOf(chat), viewerName = "Ana", onMention = {
+                                    selection.finish()
+                                    chatTab.value = true
+                                    nav.openInboxMention(it)
+                                })
+                        },
+                        detailPane = {
+                            NavHost(nav, "home") {
+                                composable("home") {
+                                    if (wide.value) WideInboxDetail(inbox, hasMentions = true,
+                                        decision = { if (!chatTab.value) InboxDecision(inbox, selection, nav, { true }, inline = true, connect = {}) },
+                                        newTask = { Text("Start a new task") })
+                                }
+                                composable("channel/{id}") { Text("chat ${it.arguments?.getString("id")}") }
+                            }
+                        })
+                    if (!wide.value) InboxDecision(inbox, selection, nav, { true }, inline = false, connect = {})
+                }
+            }
+        }
+        compose.onNodeWithText("Select a question to answer").assertIsDisplayed()
+        capture("wide-unselected-$mode")
+        val mention = compose.onNodeWithTag("inbox-mention")
+        val row = compose.onNodeWithTag("inbox-question")
+        assertTrue(mention.fetchSemanticsNode().boundsInRoot.top < row.fetchSemanticsNode().boundsInRoot.top)
+        row.performClick()
+        mention.assertIsDisplayed()
+        compose.onNodeWithTag("inbox-decision-pane").assertIsDisplayed()
+        capture("wide-selected-with-mention-$mode")
+        compose.runOnIdle { wide.value = false }
+        compose.onNodeWithTag("decision-sheet").assertIsDisplayed()
+        capture("compact-sheet-$mode")
+        compose.runOnIdle { wide.value = true }
+        mention.performClick()
+        compose.onNodeWithText("chat chat-design").assertIsDisplayed()
+        compose.onNodeWithText("Bots").assertIsDisplayed()
+        compose.onNodeWithTag("inbox-decision-pane").assertDoesNotExist()
+        assertEquals("post-colors", ChannelPostJump.pending["chat-design"])
+        androidx.test.espresso.Espresso.pressBack()
+        compose.onNodeWithText("Bots").assertIsDisplayed()
+    }
+
+    @Test fun aWideInboxWithOnlyMentionsShowsTheNewTaskPrompt() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        org.junit.Assume.assumeTrue(inst.targetContext.resources.configuration.screenWidthDp >= 600)
+        val dark = InstrumentationRegistry.getArguments().getString("darkTheme") == "true"
+        val inbox = OpenQuestions(asking())
+        runBlocking { inbox.refresh() }
+        val store = AgentStore("synthetic-no-credentials", inst.targetContext)
+        compose.setContent {
+            NuphosTheme(darkTheme = dark) {
+                CompositionLocalProvider(LocalAgentStore provides store) {
+                    val selection = rememberInboxSelection(inbox)
+                    AdaptiveHomePanes(wide = true, showingDetail = false,
+                        listPane = { InboxPage(inbox, selection, { true }, inline = true, mentions = listOf(chat), viewerName = "Ana") },
+                        detailPane = { WideInboxDetail(inbox, hasMentions = true, decision = {},
+                            newTask = { Text("Start a new task") }) })
+                }
+            }
+        }
+        compose.onNodeWithTag("inbox-mention").assertIsDisplayed()
+        compose.onNodeWithText("Start a new task").assertIsDisplayed()
+        compose.onNodeWithText("Question").assertDoesNotExist()
+        capture("wide-mentions-only-${if (dark) "dark" else "light"}")
+    }
+
+    private fun capture(name: String) {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        if (InstrumentationRegistry.getArguments().getString("captureSynthetic") != "true") return
+        compose.waitForIdle()
+        val dir = java.io.File(inst.targetContext.externalMediaDirs.first(), "additional_test_output").apply { mkdirs() }
+        val bitmap = requireNotNull(inst.uiAutomation.takeScreenshot())
+        try {
+            java.io.File(dir, "$name.png").outputStream().use { check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally {
+            bitmap.recycle()
         }
     }
 

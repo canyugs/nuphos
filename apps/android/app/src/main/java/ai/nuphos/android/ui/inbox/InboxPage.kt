@@ -165,6 +165,17 @@ internal fun rememberInboxSelection(inbox: OpenQuestions?): InboxSelection = key
 }
 
 @Composable
+internal fun WideInboxDetail(
+    inbox: OpenQuestions?,
+    hasMentions: Boolean,
+    decision: @Composable () -> Unit,
+    newTask: @Composable () -> Unit,
+) {
+    decision()
+    if (hasMentions && inbox?.loaded == true && inbox.waiting.isEmpty()) newTask()
+}
+
+@Composable
 internal fun InboxDecision(
     inbox: OpenQuestions?,
     state: InboxSelection,

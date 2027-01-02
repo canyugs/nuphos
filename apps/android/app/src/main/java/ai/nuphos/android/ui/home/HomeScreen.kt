@@ -69,6 +69,8 @@ import androidx.compose.material3.TopAppBarDefaults
 import ai.nuphos.android.session.OpenQuestions
 import ai.nuphos.android.ui.chats.rememberQuestionConnect
 import ai.nuphos.android.ui.inbox.InboxDecision
+import ai.nuphos.android.session.ChannelMentions
+import ai.nuphos.android.ui.inbox.WideInboxDetail
 import ai.nuphos.android.ui.inbox.InboxPage
 import ai.nuphos.android.ui.inbox.openInboxMention
 import ai.nuphos.android.ui.inbox.InboxSelection
@@ -398,6 +400,7 @@ fun HomeRoute(
         }
         val homePage = rememberHomePage(startOnChats = true)
         val inbox = rememberHomeInbox(agentStore)
+        val mentions = rememberHomeMentions(agentStore)
         val inboxSelection = rememberInboxSelection(inbox)
         val onInbox = HomePage.fromRoute(homePage.value) == HomePage.Inbox
         val canAnswer = rememberInboxAccess()
@@ -425,20 +428,25 @@ fun HomeRoute(
                             selectedSessionId = entry?.arguments?.getString("id"), newChatComposer = newChatComposer,
                             boards = boards, wide = wide, detailEmpty = !showingDetail,
                             selectedBoardId = entry?.arguments?.getString("boardId"),
-                            homePage = homePage, inbox = inbox, inboxSelection = inboxSelection,
+                            homePage = homePage, inbox = inbox, inboxSelection = inboxSelection, mentions = mentions,
                             assistVoice = assistVoice, onAssistVoiceOpened = { assistVoice = 0 })
                     }
                 },
                 detailPane = {
                     NavHost(nav, startDestination = "home") {
                         composable("home") {
-                            if (wide && !membershipsLoading && HomePage.fromRoute(homePage.value) == HomePage.Inbox) {
-                                inboxDetail()
-                            } else if (wide && !membershipsLoading) Column(Modifier.fillMaxSize().safeDrawingPadding().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 720.dp)) {
-                                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                    Text(stringResource(R.string.shell_start_new_task), style = MaterialTheme.typography.headlineSmall)
+                            if (wide && !membershipsLoading) {
+                                val composer: @Composable () -> Unit = {
+                                    Column(Modifier.fillMaxSize().safeDrawingPadding().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 720.dp)) {
+                                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                            Text(stringResource(R.string.shell_start_new_task), style = MaterialTheme.typography.headlineSmall)
+                                        }
+                                        newChatComposer()
+                                    }
                                 }
-                                newChatComposer()
+                                if (HomePage.fromRoute(homePage.value) == HomePage.Inbox) {
+                                    WideInboxDetail(inbox, mentions?.list?.isNotEmpty() == true, inboxDetail, composer)
+                                } else composer()
                             }
                         }
                         composable(
@@ -523,6 +531,10 @@ private fun rememberInboxAccess(): () -> Boolean {
     return { AiAccess.revision == consent && store.selectedTeam?.id == team && auth.aiAllowed }
 }
 
+@Composable
+private fun rememberHomeMentions(store: AgentStore): ChannelMentions? =
+    remember(store, store.selectedTeam?.id, store.workspaceRevision, AiAccess.revision) { store.channelMentions() }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun HomeScreen(
@@ -543,6 +555,7 @@ internal fun HomeScreen(
     homePage: MutableState<String> = rememberHomePage(startOnChats),
     inbox: OpenQuestions? = rememberHomeInbox(LocalAgentStore.current),
     inboxSelection: InboxSelection? = null,
+    mentions: ChannelMentions? = rememberHomeMentions(LocalAgentStore.current),
 ) {
     val store = LocalAgentStore.current
     val toolbarFocus = androidx.compose.ui.platform.LocalFocusManager.current
@@ -642,7 +655,6 @@ internal fun HomeScreen(
 
 
     // The workspace's open questions, polled while in the foreground as Desktop's badge is.
-    val mentions = remember(store, store.selectedTeam?.id, store.workspaceRevision, AiAccess.revision) { store.channelMentions() }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     // An invitation can arrive while the app is open, so Home looks again each time it is shown.
     LaunchedEffect(invitations, lifecycle) {
